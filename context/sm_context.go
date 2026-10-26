@@ -829,12 +829,11 @@ func (smContext *SMContext) PublishSmCtxtInfo() {
 		subscriber.IPAddress = smContext.PDUAddress.Ip.String()
 	}
 	subscriber.SmfSubState, op = mapPduSessStateToMetricStateAndOp(smContext.SMContextState)
-	subscriber.SmfId = smContext.Ref
 	if smContext.Snssai != nil {
 		subscriber.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
 	}
 	subscriber.Dnn = smContext.Dnn
-	subscriber.UpfName, subscriber.UpfAddr = smContext.getSmCtxtUpf()
+	subscriber.UpfName, _ = smContext.getSmCtxtUpf()
 	subscriber.SmfIp = SMF_Self().PodIp
 
 	metrics.UpdateLiveSubscriber(
