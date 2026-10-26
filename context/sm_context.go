@@ -287,13 +287,13 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 		}
 	}
 
-	smContext.PublishSmCtxtInfo()
-
-	// log state transition at the end
+	// Log the transition before updating the state.
 	smContext.SubCtxLog.Infof("Context state change: current state [%v] → next state [%v]",
 		smContext.SMContextState.String(), nextState.String())
 
 	smContext.SMContextState = nextState
+	// Export the updated state directly from the SMF Prometheus endpoint.
+	smContext.PublishSmCtxtInfo()
 }
 
 // *** add unit test ***//
@@ -794,48 +794,54 @@ func (smContext *SMContext) CommitSmPolicyDecision(status bool) error {
 }
 
 func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
-	var upfName, upfIP string
-	if smContext.SMContextState == SmStateActive {
-		if smContext.Tunnel != nil {
-			// Set UPF FQDN name if provided else IP-address
-			if smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.NodeIdType == NodeIdTypeFqdn {
-				upfName = string(smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.NodeIdValue)
-				upfName = strings.Split(upfName, ".")[0]
-				upfIP = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.ResolveNodeIdToIp().String()
-			} else {
-				upfName = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.GetUPFIP()
-				upfIP = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.GetUPFIP()
-			}
-		}
+	if smContext.SMContextState != SmStateActive || smContext.Tunnel == nil || len(smContext.Tunnel.DataPathPool) <= 1 {
+		return "", ""
 	}
-	return upfName, upfIP
+	dataPath := smContext.Tunnel.DataPathPool[1]
+	if dataPath == nil || dataPath.FirstDPNode == nil || dataPath.FirstDPNode.UPF == nil {
+		return "", ""
+	}
+	dpNode := dataPath.FirstDPNode
+	if dpNode == nil || dpNode.UPF == nil {
+		return "", ""
+	}
+
+	// Set UPF FQDN name if provided else IP-address.
+	if dpNode.UPF.NodeID.NodeIdType == NodeIdTypeFqdn {
+		name = strings.Split(string(dpNode.UPF.NodeID.NodeIdValue), ".")[0]
+		ip = dpNode.UPF.NodeID.ResolveNodeIdToIp().String()
+	} else {
+		name = dpNode.UPF.GetUPFIP()
+		ip = name
+	}
+	return name, ip
 }
 
-// Collect Ctxt info and publish on Kafka stream
+// PublishSmCtxtInfo updates SMF-owned live subscriber and session metrics.
+// These metrics are exposed directly on the SMF Prometheus endpoint; no Kafka
+// event is required for metricfunc aggregation.
 func (smContext *SMContext) PublishSmCtxtInfo() {
-	if !*factory.SmfConfig.Configuration.KafkaInfo.EnableKafka {
-		return
-	}
 	var op mi.SubscriberOp
-	kafkaSmCtxt := mi.CoreSubscriber{}
+	var subscriber mi.CoreSubscriber
 
-	// Populate kafka sm ctxt struct
-	kafkaSmCtxt.Imsi = smContext.Supi
+	subscriber.Imsi = smContext.Supi
 	if smContext.PDUAddress != nil && smContext.PDUAddress.Ip != nil {
-		kafkaSmCtxt.IPAddress = smContext.PDUAddress.Ip.String()
+		subscriber.IPAddress = smContext.PDUAddress.Ip.String()
 	}
-	kafkaSmCtxt.SmfSubState, op = mapPduSessStateToMetricStateAndOp(smContext.SMContextState)
-	kafkaSmCtxt.SmfId = smContext.Ref
-	kafkaSmCtxt.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
-	kafkaSmCtxt.Dnn = smContext.Dnn
-	kafkaSmCtxt.UpfName, kafkaSmCtxt.UpfAddr = smContext.getSmCtxtUpf()
-	kafkaSmCtxt.SmfIp = SMF_Self().PodIp
+	subscriber.SmfSubState, op = mapPduSessStateToMetricStateAndOp(smContext.SMContextState)
+	subscriber.SmfId = smContext.Ref
+	if smContext.Snssai != nil {
+		subscriber.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
+	}
+	subscriber.Dnn = smContext.Dnn
+	subscriber.UpfName, subscriber.UpfAddr = smContext.getSmCtxtUpf()
+	subscriber.SmfIp = SMF_Self().PodIp
 
-	// Send to stream
-	err := metrics.GetWriter().PublishPduSessEvent(kafkaSmCtxt, op)
-	if err != nil {
-		smContext.SubCtxLog.Errorf("failed to publish sm ctxt info on kafka stream: %v", err)
-	}
+	metrics.UpdateLiveSubscriber(
+		smContext.Ref, subscriber.Imsi, subscriber.IPAddress, subscriber.SmfSubState,
+		subscriber.SmfIp, subscriber.Dnn, subscriber.Slice, subscriber.UpfName,
+		op == mi.SubsOpDel,
+	)
 }
 
 func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.SubscriberOp) {

@@ -8,8 +8,10 @@ import (
 	"net"
 	"sync"
 
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/logger"
+	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
@@ -456,4 +458,14 @@ func SetUpfInactive(nodeID context.NodeID) {
 
 	upf.UPFStatus = context.NotAssociated
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
+	statusEvent := mi.MetricEvent{
+		EventType: mi.CNfStatusEvt,
+		NfStatusData: mi.CNfStatus{
+			NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusDisconnected,
+			NfName: string(upf.NodeID.NodeIdValue),
+		},
+	}
+	if err := metrics.StatWriter.PublishNfStatusEvent(statusEvent); err != nil {
+		logger.PfcpLog.Errorf("failed to update disconnected UPF status metric: %+v", err)
+	}
 }

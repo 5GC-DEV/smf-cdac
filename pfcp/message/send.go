@@ -125,19 +125,16 @@ func SendHeartbeatRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
 }
 
 func SendPfcpAssociationSetupRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
-	if *factory.SmfConfig.Configuration.KafkaInfo.EnableKafka {
-		// Send Metric event
-		upfStatus := mi.MetricEvent{
-			EventType: mi.CNfStatusEvt,
-			NfStatusData: mi.CNfStatus{
-				NfType:   mi.NfTypeUPF,
-				NfStatus: mi.NfStatusDisconnected, NfName: string(upNodeID.NodeIdValue),
-			},
-		}
-		err := metrics.StatWriter.PublishNfStatusEvent(upfStatus)
-		if err != nil {
-			logger.PfcpLog.Errorf("failed to publish UPF status event: %v", err)
-		}
+	// Mark the UPF disconnected while attempting to establish its association.
+	upfStatus := mi.MetricEvent{
+		EventType: mi.CNfStatusEvt,
+		NfStatusData: mi.CNfStatus{
+			NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusDisconnected,
+			NfName: string(upNodeID.NodeIdValue),
+		},
+	}
+	if err := metrics.StatWriter.PublishNfStatusEvent(upfStatus); err != nil {
+		logger.PfcpLog.Errorf("failed to update UPF status metric: %v", err)
 	}
 
 	if net.IP.Equal(upNodeID.ResolveNodeIdToIp(), net.IPv4zero) {
