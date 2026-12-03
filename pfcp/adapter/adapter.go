@@ -458,14 +458,5 @@ func SetUpfInactive(nodeID context.NodeID) {
 
 	upf.UPFStatus = context.NotAssociated
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
-	statusEvent := mi.MetricEvent{
-		EventType: mi.CNfStatusEvt,
-		NfStatusData: mi.CNfStatus{
-			NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusDisconnected,
-			NfName: string(upf.NodeID.NodeIdValue),
-		},
-	}
-	if err := metrics.StatWriter.PublishNfStatusEvent(statusEvent); err != nil {
-		logger.PfcpLog.Errorf("failed to update disconnected UPF status metric: %+v", err)
-	}
+	metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), false)
 }

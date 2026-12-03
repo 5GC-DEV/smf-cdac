@@ -22,12 +22,10 @@ import (
 	"github.com/google/uuid"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
-	"github.com/omec-project/smf/metrics"
 )
 
 func init() {
 	smfContext.NfInstanceID = uuid.New().String()
-	metrics.SetNfInstanceId(smfContext.NfInstanceID)
 }
 
 const (

@@ -44,11 +44,6 @@ func InitConfigFactory(f string) error {
 			SmfConfig.Configuration.WebuiUri = "webui:9876"
 		}
 
-		if SmfConfig.Configuration.KafkaInfo.EnableKafka == nil {
-			enableKafka := true
-			SmfConfig.Configuration.KafkaInfo.EnableKafka = &enableKafka
-		}
-
 		logger.CfgLog.Infof("PCSCF IPv4: %v", SmfConfig.Configuration.PCSCFInfo.IPv4Addr)
 	}
 	return nil

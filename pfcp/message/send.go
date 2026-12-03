@@ -125,17 +125,7 @@ func SendHeartbeatRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
 }
 
 func SendPfcpAssociationSetupRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
-	// Mark the UPF disconnected while attempting to establish its association.
-	upfStatus := mi.MetricEvent{
-		EventType: mi.CNfStatusEvt,
-		NfStatusData: mi.CNfStatus{
-			NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusDisconnected,
-			NfName: string(upNodeID.NodeIdValue),
-		},
-	}
-	if err := metrics.StatWriter.PublishNfStatusEvent(upfStatus); err != nil {
-		logger.PfcpLog.Errorf("failed to update UPF status metric: %v", err)
-	}
+	metrics.SetNfStatus(string(upNodeID.NodeIdValue), string(mi.NfTypeUPF), false)
 
 	if net.IP.Equal(upNodeID.ResolveNodeIdToIp(), net.IPv4zero) {
 		return fmt.Errorf("PFCP Association Setup Request failed, invalid NodeId: %v", string(upNodeID.NodeIdValue))

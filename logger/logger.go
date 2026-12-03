@@ -29,7 +29,6 @@ var (
 	FsmLog      *zap.SugaredLogger
 	TxnFsmLog   *zap.SugaredLogger
 	QosLog      *zap.SugaredLogger
-	KafkaLog    *zap.SugaredLogger
 	atomicLevel zap.AtomicLevel
 )
 
@@ -75,7 +74,6 @@ func init() {
 	FsmLog = log.Sugar().With("component", "SMF", "category", "Fsm")
 	TxnFsmLog = log.Sugar().With("component", "SMF", "category", "TxnFsm")
 	QosLog = log.Sugar().With("component", "SMF", "category", "QosFsm")
-	KafkaLog = log.Sugar().With("component", "SMF", "category", "Kafka")
 }
 
 func GetLogger() *zap.Logger {

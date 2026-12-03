@@ -29,10 +29,6 @@ func (f *Flag) setBit(position uint8) {
 	*f |= 1 << (position - 1)
 }
 
-func boolPointer(b bool) *bool {
-	return &b
-}
-
 func TestFindUEIPAddressNoAddressInCreatedPDR(t *testing.T) {
 	sessionEstablishmentResponse := message.NewSessionEstablishmentResponse(
 		0,
@@ -79,11 +75,7 @@ func TestFindUEIPAddressNoUEIPAddressInCreatedPDR(t *testing.T) {
 }
 
 func TestHandlePfcpAssociationSetupResponse(t *testing.T) {
-	kafkaInfo := factory.KafkaInfo{
-		EnableKafka: boolPointer(false),
-	}
 	configuration := &factory.Configuration{
-		KafkaInfo:        kafkaInfo,
 		EnableUpfAdapter: false,
 	}
 	factory.SmfConfig = factory.Config{

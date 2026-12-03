@@ -818,8 +818,7 @@ func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
 }
 
 // PublishSmCtxtInfo updates SMF-owned live subscriber and session metrics.
-// These metrics are exposed directly on the SMF Prometheus endpoint; no Kafka
-// event is required for metricfunc aggregation.
+// These metrics are exposed directly on the SMF Prometheus endpoint.
 func (smContext *SMContext) PublishSmCtxtInfo() {
 	var op mi.SubscriberOp
 	var subscriber mi.CoreSubscriber

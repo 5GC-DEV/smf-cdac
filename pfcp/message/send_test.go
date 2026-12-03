@@ -24,16 +24,8 @@ import (
 	"go.uber.org/zap"
 )
 
-func boolPointer(b bool) *bool {
-	return &b
-}
-
 func TestSendPfcpAssociationSetupRequest(t *testing.T) {
-	kafkaInfo := factory.KafkaInfo{
-		EnableKafka: boolPointer(false),
-	}
 	configuration := &factory.Configuration{
-		KafkaInfo:        kafkaInfo,
 		EnableUpfAdapter: false,
 	}
 	factory.SmfConfig = factory.Config{

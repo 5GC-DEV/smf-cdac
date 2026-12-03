@@ -102,17 +102,7 @@ func HandlePfcpHeartbeatResponse(msg *udp.Message) {
 		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", "RecoveryTimeStamp_mismatch")
 	}
 
-	// Update UPF status directly in the SMF Prometheus metrics.
-	upfStatus := mi.MetricEvent{
-		EventType: mi.CNfStatusEvt,
-		NfStatusData: mi.CNfStatus{
-			NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusConnected,
-			NfName: string(upf.NodeID.NodeIdValue),
-		},
-	}
-	if err := metrics.StatWriter.PublishNfStatusEvent(upfStatus); err != nil {
-		logger.PfcpLog.Errorf("failed to update UPF status metric: %+v", err)
-	}
+	metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), true)
 
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
 }
@@ -129,16 +119,7 @@ func SetUpfInactive(nodeID smf_context.NodeID, msgTypeName string) {
 	defer upf.UpfLock.Unlock()
 	upf.UPFStatus = smf_context.NotAssociated
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
-	statusEvent := mi.MetricEvent{
-		EventType: mi.CNfStatusEvt,
-		NfStatusData: mi.CNfStatus{
-			NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusDisconnected,
-			NfName: string(upf.NodeID.NodeIdValue),
-		},
-	}
-	if err := metrics.StatWriter.PublishNfStatusEvent(statusEvent); err != nil {
-		logger.PfcpLog.Errorf("failed to update disconnected UPF status metric: %+v", err)
-	}
+	metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), false)
 }
 
 func HandlePfcpPfdManagementRequest(msg *udp.Message) {
@@ -258,17 +239,7 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 		}
 		upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
 
-		// Update UPF status directly in the SMF Prometheus metrics.
-		upfStatus := mi.MetricEvent{
-			EventType: mi.CNfStatusEvt,
-			NfStatusData: mi.CNfStatus{
-				NfType: mi.NfTypeUPF, NfStatus: mi.NfStatusConnected,
-				NfName: string(upf.NodeID.NodeIdValue),
-			},
-		}
-		if err := metrics.StatWriter.PublishNfStatusEvent(upfStatus); err != nil {
-			logger.PfcpLog.Errorf("failed to update UPF status metric: %+v", err)
-		}
+		metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), true)
 
 		// Supported Features of UPF
 		if rsp.UPFunctionFeatures != nil {

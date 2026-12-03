@@ -36,11 +36,7 @@ func HTTPPostSmContexts(c *gin.Context) {
 	var err error
 	var request models.PostSmContextsRequest
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.CreateSmContext), "In", "", "")
-	err = stats.PublishMsgEvent(mi.Smf_msg_type_pdu_sess_create_req)
-	if err != nil {
-		logger.PduSessLog.Errorf("error: %v", err)
-		return
-	}
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_create_req.String())
 
 	request.JsonData = new(models.SmContextCreateData)
 

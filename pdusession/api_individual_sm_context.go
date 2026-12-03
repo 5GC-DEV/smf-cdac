@@ -40,11 +40,7 @@ func HTTPReleaseSmContext(c *gin.Context) {
 	var err error
 	logger.PduSessLog.Infoln("receive Release SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.ReleaseSmContext), "In", "", "")
-	err = stats.PublishMsgEvent(mi.Smf_msg_type_pdu_sess_release_req)
-	if err != nil {
-		logger.PduSessLog.Errorf("error: %v", err)
-		return
-	}
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_release_req.String())
 
 	var request models.ReleaseSmContextRequest
 	request.JsonData = new(models.SmContextReleaseData)
@@ -96,11 +92,7 @@ func HTTPUpdateSmContext(c *gin.Context) {
 	var err error
 	logger.PduSessLog.Infoln("receive Update SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.UpdateSmContext), "In", "", "")
-	err = stats.PublishMsgEvent(mi.Smf_msg_type_pdu_sess_modify_req)
-	if err != nil {
-		logger.PduSessLog.Errorf("error: %v", err)
-		return
-	}
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_modify_req.String())
 
 	var request models.UpdateSmContextRequest
 	request.JsonData = new(models.SmContextUpdateData)
