@@ -22,7 +22,6 @@ import (
 
 	"github.com/5GC-DEV/nas-cdac/nasMessage"
 	"github.com/5GC-DEV/openapi-cdac/models"
-	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
@@ -125,21 +124,6 @@ func SendHeartbeatRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
 }
 
 func SendPfcpAssociationSetupRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
-	if *factory.SmfConfig.Configuration.KafkaInfo.EnableKafka {
-		// Send Metric event
-		upfStatus := mi.MetricEvent{
-			EventType: mi.CNfStatusEvt,
-			NfStatusData: mi.CNfStatus{
-				NfType:   mi.NfTypeUPF,
-				NfStatus: mi.NfStatusDisconnected, NfName: string(upNodeID.NodeIdValue),
-			},
-		}
-		err := metrics.StatWriter.PublishNfStatusEvent(upfStatus)
-		if err != nil {
-			logger.PfcpLog.Errorf("failed to publish UPF status event: %v", err)
-		}
-	}
-
 	if net.IP.Equal(upNodeID.ResolveNodeIdToIp(), net.IPv4zero) {
 		return fmt.Errorf("PFCP Association Setup Request failed, invalid NodeId: %v", string(upNodeID.NodeIdValue))
 	}

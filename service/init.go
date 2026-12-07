@@ -396,11 +396,6 @@ func (smf *SMF) Start() {
 
 	// set smf collection -> later
 
-	// Init Kafka stream
-	if err := metrics.InitialiseKafkaStream(factory.SmfConfig.Configuration); err != nil {
-		logger.InitLog.Errorf("initialise kafka stream failed, %v ", err.Error())
-	}
-
 	udp.Run(pfcp.Dispatch)
 
 	for _, upf := range context.SMF_Self().UserPlaneInformation.UPFs {

@@ -152,7 +152,7 @@ func init() {
 	smfStats = initSmfStats()
 
 	if err := smfStats.register(); err != nil {
-		logger.KafkaLog.Panicln("SMF Stats register failed")
+		logger.InitLog.Panicln("SMF Stats register failed")
 	}
 }
 
@@ -161,7 +161,7 @@ func InitMetrics() {
 	http.Handle("/metrics", promhttp.Handler())
 	err := http.ListenAndServe(":9089", nil)
 	if err != nil {
-		logger.KafkaLog.Fatalf("failed to start metrics server: %v", err)
+		logger.InitLog.Fatalf("failed to start metrics server: %v", err)
 	}
 }
 

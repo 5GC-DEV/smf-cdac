@@ -20,7 +20,6 @@ import (
 	"github.com/5GC-DEV/openapi-cdac"
 	"github.com/5GC-DEV/openapi-cdac/models"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/gin-gonic/gin"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/fsm"
@@ -40,11 +39,6 @@ func HTTPReleaseSmContext(c *gin.Context) {
 	var err error
 	logger.PduSessLog.Infoln("receive Release SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.ReleaseSmContext), "In", "", "")
-	err = stats.PublishMsgEvent(mi.Smf_msg_type_pdu_sess_release_req)
-	if err != nil {
-		logger.PduSessLog.Errorf("error: %v", err)
-		return
-	}
 
 	var request models.ReleaseSmContextRequest
 	request.JsonData = new(models.SmContextReleaseData)
@@ -96,11 +90,6 @@ func HTTPUpdateSmContext(c *gin.Context) {
 	var err error
 	logger.PduSessLog.Infoln("receive Update SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.UpdateSmContext), "In", "", "")
-	err = stats.PublishMsgEvent(mi.Smf_msg_type_pdu_sess_modify_req)
-	if err != nil {
-		logger.PduSessLog.Errorf("error: %v", err)
-		return
-	}
 
 	var request models.UpdateSmContextRequest
 	request.JsonData = new(models.SmContextUpdateData)

@@ -24,7 +24,6 @@ import (
 	"github.com/5GC-DEV/openapi-cdac/models"
 	nrfCache "github.com/5GC-DEV/openapi-cdac/nrfcache"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/google/uuid"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
@@ -286,8 +285,6 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 				upf, ent, 0)
 		}
 	}
-
-	smContext.PublishSmCtxtInfo()
 
 	// log state transition at the end
 	smContext.SubCtxLog.Infof("Context state change: current state [%v] → next state [%v]",
@@ -794,76 +791,4 @@ func (smContext *SMContext) CommitSmPolicyDecision(status bool) error {
 	// Notify PCF of failure ?
 	// TODO
 	return nil
-}
-
-func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
-	var upfName, upfIP string
-	if smContext.SMContextState == SmStateActive {
-		if smContext.Tunnel != nil {
-			// Set UPF FQDN name if provided else IP-address
-			if smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.NodeIdType == NodeIdTypeFqdn {
-				upfName = string(smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.NodeIdValue)
-				upfName = strings.Split(upfName, ".")[0]
-				upfIP = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.ResolveNodeIdToIp().String()
-			} else {
-				upfName = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.GetUPFIP()
-				upfIP = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.GetUPFIP()
-			}
-		}
-	}
-	return upfName, upfIP
-}
-
-// Collect Ctxt info and publish on Kafka stream
-func (smContext *SMContext) PublishSmCtxtInfo() {
-	if !*factory.SmfConfig.Configuration.KafkaInfo.EnableKafka {
-		return
-	}
-	var op mi.SubscriberOp
-	kafkaSmCtxt := mi.CoreSubscriber{}
-
-	// Populate kafka sm ctxt struct
-	kafkaSmCtxt.Imsi = smContext.Supi
-	if smContext.PDUAddress != nil && smContext.PDUAddress.Ip != nil {
-		kafkaSmCtxt.IPAddress = smContext.PDUAddress.Ip.String()
-	}
-	kafkaSmCtxt.SmfSubState, op = mapPduSessStateToMetricStateAndOp(smContext.SMContextState)
-	kafkaSmCtxt.SmfId = smContext.Ref
-	kafkaSmCtxt.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
-	kafkaSmCtxt.Dnn = smContext.Dnn
-	kafkaSmCtxt.UpfName, kafkaSmCtxt.UpfAddr = smContext.getSmCtxtUpf()
-	kafkaSmCtxt.SmfIp = SMF_Self().PodIp
-
-	// Send to stream
-	err := metrics.GetWriter().PublishPduSessEvent(kafkaSmCtxt, op)
-	if err != nil {
-		smContext.SubCtxLog.Errorf("failed to publish sm ctxt info on kafka stream: %v", err)
-	}
-}
-
-func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.SubscriberOp) {
-	switch state {
-	case SmStateInit:
-		return IDLE, mi.SubsOpAdd
-	case SmStateActivePending:
-		return IDLE, mi.SubsOpMod
-	case SmStateActive:
-		return CONNECTED, mi.SubsOpMod
-	case SmStateInActivePending:
-		return IDLE, mi.SubsOpMod
-	case SmStateModify:
-		return CONNECTED, mi.SubsOpMod
-	case SmStatePfcpCreatePending:
-		return IDLE, mi.SubsOpMod
-	case SmStatePfcpModify:
-		return CONNECTED, mi.SubsOpMod
-	case SmStatePfcpRelease:
-		return DISCONNECTED, mi.SubsOpDel
-	case SmStateRelease:
-		return DISCONNECTED, mi.SubsOpDel
-	case SmStateN1N2TransferPending:
-		return IDLE, mi.SubsOpMod
-	default:
-		return "unknown", mi.SubsOpDel
-	}
 }

@@ -12,9 +12,7 @@ import (
 	"net"
 
 	"github.com/5GC-DEV/openapi-cdac/models"
-	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	smf_context "github.com/omec-project/smf/context"
-	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/pfcp/ies"
@@ -101,21 +99,6 @@ func HandlePfcpHeartbeatResponse(msg *udp.Message) {
 
 		// TODO: Session cleanup required and updated to AMF/PCF
 		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", "RecoveryTimeStamp_mismatch")
-	}
-
-	if *factory.SmfConfig.Configuration.KafkaInfo.EnableKafka {
-		// Send Metric event
-		upfStatus := mi.MetricEvent{
-			EventType: mi.CNfStatusEvt,
-			NfStatusData: mi.CNfStatus{
-				NfType:   mi.NfTypeUPF,
-				NfStatus: mi.NfStatusConnected, NfName: string(upf.NodeID.NodeIdValue),
-			},
-		}
-		err := metrics.StatWriter.PublishNfStatusEvent(upfStatus)
-		if err != nil {
-			logger.PfcpLog.Errorf("failed to publish NfStatusEvent: %+v", err)
-		}
 	}
 
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
@@ -251,21 +234,6 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 			RecoveryTimeStamp: recoveryTimestamp,
 		}
 		upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
-
-		if *factory.SmfConfig.Configuration.KafkaInfo.EnableKafka {
-			// Send Metric event
-			upfStatus := mi.MetricEvent{
-				EventType: mi.CNfStatusEvt,
-				NfStatusData: mi.CNfStatus{
-					NfType:   mi.NfTypeUPF,
-					NfStatus: mi.NfStatusConnected, NfName: string(upf.NodeID.NodeIdValue),
-				},
-			}
-			err := metrics.StatWriter.PublishNfStatusEvent(upfStatus)
-			if err != nil {
-				logger.PfcpLog.Errorf("failed to publish NfStatusEvent: %+v", err)
-			}
-		}
 
 		// Supported Features of UPF
 		if rsp.UPFunctionFeatures != nil {
