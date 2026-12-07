@@ -164,7 +164,6 @@ func ToBsonMNodeInDB(data *DataPathNodeInDB) (ret bson.M) {
 // every call did a full collection scan followed by an insert.
 // If multi-UPF chained paths are needed, rewrite it with a per-session key
 // (ref + path id + node id) and an index on that key before re-enabling.
-
 func StoreNodeInDB(nodeInDB *DataPathNodeInDB) {
 	itemBsonA := ToBsonMNodeInDB(nodeInDB)
 	filter := bson.M{"nodeIDInDB": nodeInDB.DataPathNodeUPFNodeID}

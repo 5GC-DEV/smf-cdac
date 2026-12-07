@@ -34,43 +34,6 @@ const (
 	SmfCounterCol = "smf.data.smfCount"
 )
 
-/*func SetupSmfCollection() {
-	dbName := "sdcore_smf"
-	dbUrl := "mongodb://mongodb-arbiter-headless"
-
-	if factory.SmfConfig.Configuration.Mongodb.Url != "" {
-		dbUrl = factory.SmfConfig.Configuration.Mongodb.Url
-	}
-
-	if factory.SmfConfig.Configuration.SmfDbName != "" {
-		dbName = factory.SmfConfig.Configuration.SmfDbName
-	}
-
-	logger.CfgLog.Infof("initialising db name [%v] url [%v]", dbName, dbUrl)
-
-	// UUID table
-	mongoapi.ConnectMongo(dbUrl, dbName)
-	_, err := mongoapi.CommonDBClient.CreateIndex(SmContextDataColl, "ref")
-	if err != nil {
-		logger.DataRepoLog.Errorln("create index failed on ref field")
-	}
-
-	// SEID Table
-	_, err = mongoapi.CommonDBClient.CreateIndex(SeidSmContextCol, "seid")
-	if err != nil {
-		logger.DataRepoLog.Errorln("create index failed on TxnId field")
-	}
-
-	smfCount := mongoapi.CommonDBClient.GetUniqueIdentity("smfCount")
-	logger.DataRepoLog.Infof("unique id - init smfCount %d", smfCount)
-
-	// set os env
-	setEnvErr := os.Setenv("SMF_COUNT", strconv.Itoa(int(smfCount)))
-	if setEnvErr != nil {
-		logger.DataRepoLog.Errorln("setting SMF_COUNT env variable is failed")
-	}
-}*/
-
 func SetupSmfCollection() {
 	dbName := "sdcore_smf"
 	dbUrl := "mongodb://mongodb-arbiter-headless"
@@ -298,6 +261,11 @@ func StoreSmContextInDB(smContext *SMContext) {
 	}
 }
 
+func IsSMContextActive(ref string) bool {
+	_, ok := smContextPool.Load(ref)
+	return ok
+}
+
 type SeidSmContextRef struct {
 	Ref  string `json:"ref" yaml:"ref" bson:"ref"`
 	Seid string `json:"seid" yaml:"seid" bson:"seid"`
@@ -460,6 +428,15 @@ func DeleteSmContextInDBByRef(ref string) {
 	delRefErr := mongoapi.CommonDBClient.RestfulAPIDeleteOne(RefSeidCol, filter)
 	if delRefErr != nil {
 		logger.DataRepoLog.Warnln(delRefErr)
+	}
+
+}
+
+func DeleteSeidMappingInDB(seidUint uint64) {
+	seid := SeidConv(seidUint)
+	filter := bson.M{"seid": seid}
+	if err := mongoapi.CommonDBClient.RestfulAPIDeleteOne(SeidSmContextCol, filter); err != nil {
+		logger.DataRepoLog.Warnln(err)
 	}
 }
 
