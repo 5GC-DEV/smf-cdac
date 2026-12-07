@@ -15,6 +15,7 @@ import (
 	"reflect"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/5GC-DEV/util-cdac/idgenerator"
 	"github.com/5GC-DEV/util-cdac/mongoapi"
@@ -47,26 +48,31 @@ func SetupSmfCollection() {
 
 	logger.CfgLog.Infof("initialising db name [%v] url [%v]", dbName, dbUrl)
 
-	// UUID table
 	mongoapi.ConnectMongo(dbUrl, dbName)
-	_, err := mongoapi.CommonDBClient.CreateIndex(SmContextDataColl, "ref")
-	if err != nil {
-		logger.DataRepoLog.Errorln("create index failed on ref field")
+
+	// CHANGED: log the actual error and the collection name
+	// smContext table: lookup by ref
+	if _, err := mongoapi.CommonDBClient.CreateIndex(SmContextDataColl, "ref"); err != nil {
+		logger.DataRepoLog.Errorf("create index failed on %s.ref: %v", SmContextDataColl, err)
 	}
 
-	// SEID Table
-	_, err = mongoapi.CommonDBClient.CreateIndex(SeidSmContextCol, "seid")
-	if err != nil {
-		logger.DataRepoLog.Errorln("create index failed on TxnId field")
+	// CHANGED (new): refToSeid table, lookup by ref
+	if _, err := mongoapi.CommonDBClient.CreateIndex(RefSeidCol, "ref"); err != nil {
+		logger.DataRepoLog.Errorf("create index failed on %s.ref: %v", RefSeidCol, err)
+	}
+
+	// CHANGED: log message previously said "TxnId" instead of seid
+	// seidSmContext table: lookup by seid
+	if _, err := mongoapi.CommonDBClient.CreateIndex(SeidSmContextCol, "seid"); err != nil {
+		logger.DataRepoLog.Errorf("create index failed on %s.seid: %v", SeidSmContextCol, err)
 	}
 
 	smfCount := mongoapi.CommonDBClient.GetUniqueIdentity("smfCount")
 	logger.DataRepoLog.Infof("unique id - init smfCount %d", smfCount)
 
 	// set os env
-	setEnvErr := os.Setenv("SMF_COUNT", strconv.Itoa(int(smfCount)))
-	if setEnvErr != nil {
-		logger.DataRepoLog.Errorln("setting SMF_COUNT env variable is failed")
+	if setEnvErr := os.Setenv("SMF_COUNT", strconv.Itoa(int(smfCount))); setEnvErr != nil {
+		logger.DataRepoLog.Errorf("setting SMF_COUNT env variable failed: %v", setEnvErr)
 	}
 }
 
@@ -247,11 +253,17 @@ func StoreSmContextInDB(smContext *SMContext) {
 	logger.DataRepoLog.Infoln("db - Store SMContext In DB w ref")
 	filter := bson.M{"ref": ref}
 	logger.DataRepoLog.Infof("filter: %+v", filter)
-
+	dbStart := time.Now()
 	_, postErr := mongoapi.CommonDBClient.RestfulAPIPost(SmContextDataColl, filter, smContextBsonA)
+	logger.DataRepoLog.Infof("RestfulAPIPost execution time: %v", time.Since(dbStart))
 	if postErr != nil {
 		logger.DataRepoLog.Warnln(postErr)
 	}
+}
+
+func IsSMContextActive(ref string) bool {
+	_, ok := smContextPool.Load(ref)
+	return ok
 }
 
 type SeidSmContextRef struct {
@@ -305,8 +317,14 @@ func GetSeidByRefInDB(ref string) (seid uint64) {
 	result, getOneErr := mongoapi.CommonDBClient.RestfulAPIGetOne(RefSeidCol, filter)
 	if getOneErr != nil {
 		logger.DataRepoLog.Warnln(getOneErr)
+		return 0
 	}
-	seidStr := result["seid"].(string)
+	// CHANGED: avoid panic when no document is found or the type is unexpected
+	seidStr, ok := result["seid"].(string)
+	if !ok {
+		logger.DataRepoLog.Warnf("GetSeidByRefInDB: seid not found for ref %v", ref)
+		return 0
+	}
 	seid, err := strconv.ParseUint(seidStr, 16, 64)
 	if err != nil {
 		logger.DataRepoLog.Errorf("seid unmarshall error: %v", err)
@@ -351,7 +369,12 @@ func GetSMContextBySEIDInDB(seidUint uint64) (smContext *SMContext) {
 		logger.DataRepoLog.Warnln(getOneErr)
 	}
 	if result != nil {
-		ref := result["ref"].(string)
+		// CHANGED: safe type assertion (avoid panic)
+		ref, ok := result["ref"].(string)
+		if !ok {
+			logger.DataRepoLog.Warnf("ref missing in seid document for seid: %v", seid)
+			return nil
+		}
 		logger.DataRepoLog.Debugln("StoreSeidContextInDB, result string:", ref)
 		return GetSMContext(ref)
 	} else {
@@ -372,7 +395,12 @@ func DeleteSmContextInDBBySEID(seidUint uint64) {
 		logger.DataRepoLog.Warnln(getOneErr)
 	}
 	if result != nil {
-		ref := result["ref"].(string)
+		// CHANGED: safe type assertion (avoid panic)
+		ref, ok := result["ref"].(string)
+		if !ok {
+			logger.DataRepoLog.Warnf("ref missing in seid document for seid: %v", seid)
+			return
+		}
 
 		delOneErr := mongoapi.CommonDBClient.RestfulAPIDeleteOne(SeidSmContextCol, filter)
 		if delOneErr != nil {
@@ -393,6 +421,21 @@ func DeleteSmContextInDBByRef(ref string) {
 	delOneErr := mongoapi.CommonDBClient.RestfulAPIDeleteOne(SmContextDataColl, filter)
 	if delOneErr != nil {
 		logger.DataRepoLog.Warnln(delOneErr)
+	}
+	// CHANGED (new): also remove the ref->seid mapping, otherwise refToSeid
+	// grows forever (one document per session ever created).
+	// If something in your code reads refToSeid AFTER this delete, remove this block.
+	delRefErr := mongoapi.CommonDBClient.RestfulAPIDeleteOne(RefSeidCol, filter)
+	if delRefErr != nil {
+		logger.DataRepoLog.Warnln(delRefErr)
+	}
+}
+
+func DeleteSeidMappingInDB(seidUint uint64) {
+	seid := SeidConv(seidUint)
+	filter := bson.M{"seid": seid}
+	if err := mongoapi.CommonDBClient.RestfulAPIDeleteOne(SeidSmContextCol, filter); err != nil {
+		logger.DataRepoLog.Warnln(err)
 	}
 }
 
