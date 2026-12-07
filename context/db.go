@@ -429,7 +429,6 @@ func DeleteSmContextInDBByRef(ref string) {
 	if delRefErr != nil {
 		logger.DataRepoLog.Warnln(delRefErr)
 	}
-
 }
 
 func DeleteSeidMappingInDB(seidUint uint64) {
