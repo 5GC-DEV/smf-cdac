@@ -11,6 +11,7 @@ package metrics
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/omec-project/smf/logger"
 	"github.com/prometheus/client_golang/prometheus"
@@ -32,9 +33,27 @@ type SmfStats struct {
 	sessFailure        *prometheus.CounterVec
 	resSetupFailure    *prometheus.CounterVec
 	ue_session_ip_info *prometheus.GaugeVec
+	coreSubscriber     *prometheus.GaugeVec
+	nfStatus           *prometheus.GaugeVec
+	smfSvcStats        *prometheus.CounterVec
+	sessionsTotal      *prometheus.GaugeVec
 }
 
 var smfStats *SmfStats
+
+// liveSubscriber stores the current labels for one SM context. Using the SM
+// context reference as the key keeps multiple PDU sessions for one SUPI distinct.
+type liveSubscriber struct {
+	imsi, ip, state, smfIP, dnn, slice, upf string
+}
+
+type sessionGroup struct {
+	smfIP, slice, dnn, upf string
+}
+
+var liveSubscriberMu sync.Mutex
+var liveSubscribers = make(map[string]liveSubscriber)
+var liveSessionGroups = make(map[sessionGroup]float64)
 
 func initSmfStats() *SmfStats {
 	return &SmfStats{
@@ -65,8 +84,28 @@ func initSmfStats() *SmfStats {
 
 		sessions: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smf_pdu_sessions",
-			Help: "Number of SMF PDU sessions currently in the SMF",
+			Help: "Number of SMF PDU sessions grouped by SMF, slice, DNN and UPF",
+		}, []string{"smf_ip", "slice", "dnn", "upf"}),
+
+		sessionsTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "smf_pdu_sessions_total",
+			Help: "Total number of SM contexts currently in the SMF, by instance",
 		}, []string{"node_id"}),
+
+		coreSubscriber: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "core_subscriber",
+			Help: "Current SMF subscriber and PDU-session details",
+		}, []string{"imsi", "ip_addr", "state", "smf_ip", "dnn", "slice", "upf"}),
+
+		nfStatus: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "nf_status",
+			Help: "Network function status (1=connected, 0=disconnected)",
+		}, []string{"Nfname", "nfType"}),
+
+		smfSvcStats: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "smf_svc_stats",
+			Help: "SMF service message counters",
+		}, []string{"smfid", "msgtype"}),
 
 		sessProfile: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smf_pdu_session_profile",
@@ -122,6 +161,18 @@ func (ps *SmfStats) register() error {
 		return err
 	}
 	if err := prometheus.Register(ps.sessions); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.sessionsTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.coreSubscriber); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.nfStatus); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.smfSvcStats); err != nil {
 		return err
 	}
 	if err := prometheus.Register(ps.sessProfile); err != nil {
@@ -192,7 +243,77 @@ func IncrementSvcUdmMsgStats(smfID, msgType, direction, result, reason string) {
 
 // SetSessStats maintains Session level stats
 func SetSessStats(nodeId string, count uint64) {
-	smfStats.sessions.WithLabelValues(nodeId).Set(float64(count))
+	smfStats.sessionsTotal.WithLabelValues(nodeId).Set(float64(count))
+}
+
+// UpdateLiveSubscriber maintains the SMF-owned live subscriber series and the
+// grouped PDU-session count formerly maintained by metricfunc.
+func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf string, remove bool) {
+	if contextKey == "" {
+		contextKey = imsi
+	}
+	if contextKey == "" {
+		return
+	}
+
+	current := liveSubscriber{imsi: imsi, ip: ip, state: state, smfIP: smfIP, dnn: dnn, slice: slice, upf: upf}
+	currentGroup := sessionGroup{smfIP: smfIP, slice: slice, dnn: dnn, upf: upf}
+
+	liveSubscriberMu.Lock()
+	defer liveSubscriberMu.Unlock()
+
+	previous, exists := liveSubscribers[contextKey]
+	if exists {
+		smfStats.coreSubscriber.DeleteLabelValues(previous.imsi, previous.ip, previous.state, previous.smfIP, previous.dnn, previous.slice, previous.upf)
+	}
+
+	if remove {
+		if exists {
+			decrementSessionGroup(sessionGroup{smfIP: previous.smfIP, slice: previous.slice, dnn: previous.dnn, upf: previous.upf})
+			delete(liveSubscribers, contextKey)
+		}
+		return
+	}
+
+	if !exists {
+		liveSessionGroups[currentGroup]++
+	} else {
+		previousGroup := sessionGroup{smfIP: previous.smfIP, slice: previous.slice, dnn: previous.dnn, upf: previous.upf}
+		if previousGroup != currentGroup {
+			decrementSessionGroup(previousGroup)
+			liveSessionGroups[currentGroup]++
+		}
+	}
+	liveSubscribers[contextKey] = current
+	smfStats.coreSubscriber.WithLabelValues(imsi, ip, state, smfIP, dnn, slice, upf).Set(1)
+	smfStats.sessions.WithLabelValues(smfIP, slice, dnn, upf).Set(liveSessionGroups[currentGroup])
+}
+
+func decrementSessionGroup(group sessionGroup) {
+	count := liveSessionGroups[group] - 1
+	if count <= 0 {
+		delete(liveSessionGroups, group)
+		// Keep the label series at zero so the SMO can distinguish an empty
+		// group from a metric that has never been observed.
+		smfStats.sessions.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(0)
+		return
+	}
+	liveSessionGroups[group] = count
+	smfStats.sessions.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(count)
+}
+
+// SetNfStatus exposes UPF association state directly from the SMF metrics endpoint.
+func SetNfStatus(nfName, nfType string, connected bool) {
+	value := 0.0
+	if connected {
+		value = 1
+	}
+	smfStats.nfStatus.WithLabelValues(nfName, nfType).Set(value)
+}
+
+// IncrementSmfSvcStats exposes service-message counters directly from SMF.
+func IncrementSmfSvcStats(smfID, msgType string) {
+	smfStats.smfSvcStats.WithLabelValues(smfID, msgType).Inc()
 }
 
 // SetSessProfileStats maintains Session profile info

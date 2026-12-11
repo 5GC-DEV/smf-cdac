@@ -22,6 +22,7 @@ import (
 
 	"github.com/5GC-DEV/nas-cdac/nasMessage"
 	"github.com/5GC-DEV/openapi-cdac/models"
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
@@ -124,6 +125,9 @@ func SendHeartbeatRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
 }
 
 func SendPfcpAssociationSetupRequest(upNodeID smf_context.NodeID, upfPort uint16) error {
+	// Mark the UPF disconnected while attempting to establish its association.
+	metrics.SetNfStatus(string(upNodeID.NodeIdValue), string(mi.NfTypeUPF), false)
+
 	if net.IP.Equal(upNodeID.ResolveNodeIdToIp(), net.IPv4zero) {
 		return fmt.Errorf("PFCP Association Setup Request failed, invalid NodeId: %v", string(upNodeID.NodeIdValue))
 	}
