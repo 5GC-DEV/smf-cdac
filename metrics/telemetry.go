@@ -51,9 +51,11 @@ type sessionGroup struct {
 	smfIP, slice, dnn, upf string
 }
 
-var liveSubscriberMu sync.Mutex
-var liveSubscribers = make(map[string]liveSubscriber)
-var liveSessionGroups = make(map[sessionGroup]float64)
+var (
+	liveSubscriberMu  sync.Mutex
+	liveSubscribers   = make(map[string]liveSubscriber)
+	liveSessionGroups = make(map[sessionGroup]float64)
+)
 
 func initSmfStats() *SmfStats {
 	return &SmfStats{
