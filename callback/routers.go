@@ -15,10 +15,10 @@
 package callback
 
 import (
-	utilLogger "github.com/5GC-DEV/util-cdac/logger"
-	"github.com/5GC-DEV/util-cdac/middleware"
 	"github.com/gin-gonic/gin"
 	"github.com/omec-project/smf/logger"
+	utilLogger "github.com/omec-project/util/logger"
+	"github.com/omec-project/util/middleware"
 )
 
 // Route is the information for every URI.

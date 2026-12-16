@@ -4,9 +4,10 @@ go 1.24.0
 
 require (
 	github.com/5GC-DEV/config5g-cdac v0.2.1
-	github.com/5GC-DEV/nas-cdac v0.4.2
-	github.com/5GC-DEV/openapi-cdac v0.4.3
-	github.com/5GC-DEV/util-cdac v0.5.1
+	github.com/omec-project/nas/v2 v2.2.8
+	github.com/omec-project/ngap/v2 v2.1.11
+	github.com/omec-project/openapi/v2 v2.8.0
+	github.com/omec-project/util v1.10.3
 	github.com/antihax/optional v1.0.0
 	github.com/gin-gonic/gin v1.10.1
 	github.com/google/uuid v1.6.0
@@ -22,7 +23,6 @@ require (
 	gopkg.in/yaml.v2 v2.4.0
 )
 
-require github.com/omec-project/openapi v1.4.1 // indirect
 
 require (
 	github.com/Azure/go-ansiterm v0.0.0-20230124172434-306776ec8161 // indirect
