@@ -13,8 +13,8 @@ package factory
 import (
 	"time"
 
+	utilLogger "github.com/5GC-DEV/util-cdac/logger"
 	"github.com/omec-project/openapi/v2/models"
-	utilLogger "github.com/omec-project/util/logger"
 )
 
 const (

@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5GC-DEV/util-cdac/mongoapi"
 	"github.com/omec-project/openapi/v2/models"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/qos"
-	"github.com/omec-project/util/mongoapi"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.mongodb.org/mongo-driver/v2/bson"
 )

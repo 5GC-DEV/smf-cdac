@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
 	smf_context "github.com/omec-project/smf/context"
@@ -21,7 +22,6 @@ import (
 	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/producer"
 	"github.com/omec-project/smf/util"
-	mi "github.com/omec-project/util/metricinfo"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 )

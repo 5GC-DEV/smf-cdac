@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/5GC-DEV/util-cdac/httpwrapper"
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/google/uuid"
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/Namf_Communication"
@@ -33,8 +35,6 @@ import (
 	errors "github.com/omec-project/smf/smferrors"
 	"github.com/omec-project/smf/transaction"
 	util "github.com/omec-project/smf/util"
-	"github.com/omec-project/util/httpwrapper"
-	mi "github.com/omec-project/util/metricinfo"
 	"go.uber.org/zap"
 )
 

@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/5GC-DEV/util-cdac/http2_util"
+	utilLogger "github.com/5GC-DEV/util-cdac/logger"
 	nasLogger "github.com/omec-project/nas/v2/logger"
 	ngapLogger "github.com/omec-project/ngap/v2/logger"
 	openapiLogger "github.com/omec-project/openapi/v2/logger"
@@ -39,8 +41,6 @@ import (
 	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/pfcp/upf"
 	"github.com/omec-project/smf/polling"
-	"github.com/omec-project/util/http2_util"
-	utilLogger "github.com/omec-project/util/logger"
 	"github.com/urfave/cli/v3"
 )
 

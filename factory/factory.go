@@ -14,8 +14,8 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/5GC-DEV/util-cdac/nfconfig"
 	"github.com/omec-project/smf/logger"
-	"github.com/omec-project/util/nfconfig"
 )
 
 var (

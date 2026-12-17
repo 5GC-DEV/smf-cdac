@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/nas/v2/nasType"
 	"github.com/omec-project/openapi/v2/models"
 	nrfCache "github.com/omec-project/openapi/v2/nrfcache"
@@ -24,7 +25,6 @@ import (
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/transaction"
 	"github.com/omec-project/smf/util"
-	"github.com/omec-project/util/httpwrapper"
 )
 
 var (

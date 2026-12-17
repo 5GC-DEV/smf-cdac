@@ -22,6 +22,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/gin-gonic/gin"
 	"github.com/omec-project/openapi/v2"
 	"github.com/omec-project/openapi/v2/models"
@@ -33,7 +34,6 @@ import (
 	"github.com/omec-project/smf/msgtypes/svcmsgtypes"
 	"github.com/omec-project/smf/transaction"
 	smfutil "github.com/omec-project/smf/util"
-	"github.com/omec-project/util/httpwrapper"
 )
 
 var (

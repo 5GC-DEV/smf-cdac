@@ -8,7 +8,7 @@ package context
 import (
 	"testing"
 
-	"github.com/omec-project/util/idgenerator"
+	"github.com/5GC-DEV/util-cdac/idgenerator"
 )
 
 const testSupiImsi001 = "imsi-001"

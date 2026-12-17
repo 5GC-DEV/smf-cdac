@@ -13,6 +13,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
@@ -23,7 +24,6 @@ import (
 	"github.com/omec-project/smf/smferrors"
 	"github.com/omec-project/smf/transaction"
 	"github.com/omec-project/smf/util"
-	"github.com/omec-project/util/httpwrapper"
 )
 
 type pfcpAction struct {

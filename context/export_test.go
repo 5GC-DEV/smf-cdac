@@ -6,7 +6,7 @@ package context
 import (
 	"net"
 
-	mi "github.com/omec-project/util/metricinfo"
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 )
 
 // Exported to the external tests in this directory only.
