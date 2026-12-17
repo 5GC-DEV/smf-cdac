@@ -20,6 +20,7 @@ import (
 	"github.com/5GC-DEV/openapi-cdac"
 	"github.com/5GC-DEV/openapi-cdac/models"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/gin-gonic/gin"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/fsm"
@@ -35,6 +36,7 @@ func HTTPPostSmContexts(c *gin.Context) {
 	var err error
 	var request models.PostSmContextsRequest
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.CreateSmContext), "In", "", "")
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_create_req.String())
 
 	request.JsonData = new(models.SmContextCreateData)
 

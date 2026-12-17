@@ -7,7 +7,9 @@ package fsm
 import (
 	"fmt"
 
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	smf_context "github.com/omec-project/smf/context"
+	stats "github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/producer"
 	"github.com/omec-project/smf/transaction"
 )
@@ -90,8 +92,10 @@ func EmptyEventHandler(event SmEvent, eventData *SmEventData) (smf_context.SMCon
 
 func HandleStateInitEventPduSessCreate(event SmEvent, eventData *SmEventData) (smf_context.SMContextState, error) {
 	if err := producer.HandlePDUSessionSMContextCreate(eventData.Txn); err != nil {
+		stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_create_rsp_failure.String())
 		return smf_context.SmStateInit, fmt.Errorf("pdu session create: %v", err)
 	}
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_create_rsp_success.String())
 
 	return smf_context.SmStatePfcpCreatePending, nil
 }
@@ -146,10 +150,13 @@ func HandleStateActiveEventPduSessModify(event SmEvent, eventData *SmEventData) 
 	txn := eventData.Txn.(*transaction.Transaction)
 	smCtxt := txn.Ctxt.(*smf_context.SMContext)
 
+	// Count modification outcomes here, outside the creation N1N2 transfer.
 	if err := producer.HandlePDUSessionSMContextUpdate(eventData.Txn); err != nil {
+		stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_modify_rsp_failure.String())
 		smCtxt.SubFsmLog.Errorf("sm context update error, %v ", err.Error())
 		return smf_context.SmStateActive, err
 	}
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_modify_rsp_success.String())
 	return smf_context.SmStateActive, nil
 }
 
@@ -158,9 +165,11 @@ func HandleStateActiveEventPduSessRelease(event SmEvent, eventData *SmEventData)
 	smCtxt := txn.Ctxt.(*smf_context.SMContext)
 
 	if err := producer.HandlePDUSessionSMContextRelease(eventData.Txn); err != nil {
+		stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_release_rsp_failure.String())
 		smCtxt.SubFsmLog.Errorf("sm context release error, %v ", err.Error())
 		return smf_context.SmStateInit, err
 	}
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_release_rsp_success.String())
 	return smf_context.SmStateInit, nil
 }
 
