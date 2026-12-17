@@ -32,13 +32,23 @@ func BuildPfcpHeartbeatResponse(sequenceNumber uint32, recoveryTimeStamp time.Ti
 	)
 }
 
-func BuildPfcpAssociationSetupRequest(sequenceNumber uint32, recoveryTimeStamp time.Time, nodeID string) *message.AssociationSetupRequest {
-	return message.NewAssociationSetupRequest(
-		sequenceNumber,
+// BuildPfcpAssociationSetupRequest builds the request that sets up the association with a UP function.
+//
+// With retainSessions it asks the UP function to keep the PFCP sessions of any association it already
+// holds for this node ID: TS 29.244 clause 6.2.6.2.2 has it delete them otherwise. A PFCP Session
+// Retention Information IE naming no CP PFCP Entity IP Address asks for all of them. It is asked for
+// only when the SMF keeps its sessions in the datastore: one that does not cannot find them again
+// after a restart, and a UP function that kept them would hold them for good.
+func BuildPfcpAssociationSetupRequest(sequenceNumber uint32, recoveryTimeStamp time.Time, nodeID string, retainSessions bool) *message.AssociationSetupRequest {
+	ies := []*ie.IE{
 		ie.NewNodeIDHeuristic(nodeID),
 		ie.NewRecoveryTimeStamp(recoveryTimeStamp),
 		ie.NewCPFunctionFeatures(0),
-	)
+	}
+	if retainSessions {
+		ies = append(ies, ie.NewPFCPSessionRetentionInformation(nil))
+	}
+	return message.NewAssociationSetupRequest(sequenceNumber, ies...)
 }
 
 func BuildPfcpAssociationSetupResponse(cause uint8, recoveryTimeStamp time.Time, nodeID string) *message.AssociationSetupResponse {
@@ -292,6 +302,11 @@ func BuildPfcpSessionEstablishmentRequest(
 		if pdr.State == context.RULE_INITIAL {
 			ies = append(ies, pdrToCreatePDR(pdr))
 		}
+		// Created, like the FARs and QERs below. Left at RULE_INITIAL, the first modification to
+		// carry the PDR without marking it re-created it under the same identifier. Restoration
+		// sets every rule back to RULE_INITIAL itself before re-establishing, so it is not relying
+		// on this.
+		pdr.State = context.RULE_CREATE
 	}
 
 	for _, far := range farList {
@@ -372,17 +387,22 @@ func BuildPfcpSessionModificationRequest(
 	}
 
 	for _, pdr := range removePDR {
-		ies = append(ies, buildRemovePDRIE(pdr))
+		if pdr != nil {
+			ies = append(ies, buildRemovePDRIE(pdr))
+		}
 	}
 
 	for _, far := range removeFAR {
-		ies = append(ies, buildRemoveFARIE(far))
+		if far != nil {
+			ies = append(ies, buildRemoveFARIE(far))
+		}
 	}
 
 	for _, qer := range removeQER {
-		ies = append(ies, buildRemoveQERIE(qer))
+		if qer != nil {
+			ies = append(ies, buildRemoveQERIE(qer))
+		}
 	}
-
 	return message.NewSessionModificationRequest(
 		0,
 		0,

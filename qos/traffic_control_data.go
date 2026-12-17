@@ -10,7 +10,7 @@ type TrafficControlUpdate struct {
 	add, mod, del map[string]*models.TrafficControlData
 }
 
-func GetTrafficControlUpdate(tcData, ctxtTcData map[string]*models.TrafficControlData) *TrafficControlUpdate {
+func GetTrafficControlUpdate(tcData map[string]*models.TrafficControlData, ctxtTcData map[string]*models.TrafficControlData) *TrafficControlUpdate {
 	if len(tcData) == 0 {
 		return nil
 	}
@@ -23,22 +23,34 @@ func GetTrafficControlUpdate(tcData, ctxtTcData map[string]*models.TrafficContro
 
 	// Compare against Ctxt rules to get added or modified rules
 	for name, pcfTc := range tcData {
-		// if pcfRule is nil then it need to be deleted
-		if pcfTc == nil {
-			// change.del[name] = pcfTc // nil
-			change.del[name] = nil
+		tc := models.NewTrafficControlDataWithDefaults()
+		if pcfTc != nil {
+			*tc = *pcfTc
+		}
+		// an entry with no identifier is a deletion
+		if tc.GetTcId() == "" {
+			change.del[name] = tc
 			continue
 		}
 
 		// match against SM ctxt Rules for add/mod
 		if ctxtTc := ctxtTcData[name]; ctxtTc == nil {
-			change.add[name] = pcfTc
-		} else if GetTCDataChanges(pcfTc, ctxtTc) {
-			change.mod[name] = pcfTc
+			change.add[name] = tc
+		} else if GetTCDataChanges(tc, ctxtTc) {
+			change.mod[name] = tc
 		}
 	}
 
 	return &change
+}
+
+// GetModified returns the traffic control entries the decision changes.
+func (upd *TrafficControlUpdate) GetModified() map[string]*models.TrafficControlData {
+	if upd == nil {
+		return nil
+	}
+
+	return upd.mod
 }
 
 func CommitTrafficControlUpdate(smCtxtPolData *SmCtxtPolicyData, update *TrafficControlUpdate) {
@@ -51,8 +63,10 @@ func CommitTrafficControlUpdate(smCtxtPolData *SmCtxtPolicyData, update *Traffic
 		}
 	}
 
-	// Mod rules
-	// TODO
+	// Modified entries replace what was committed, for the reason CommitQosFlowDescUpdate gives.
+	for name, tc := range update.mod {
+		smCtxtPolData.SmCtxtTCData.TrafficControlData[name] = tc
+	}
 
 	// Del Rules
 	if len(update.del) > 0 {
@@ -67,11 +81,13 @@ func GetTCDataChanges(pcfTc, ctxtTc *models.TrafficControlData) bool {
 		return true
 	}
 
+	// By value, for the reason GetQosDataChanges gives: compared by pointer, every entry of a decoded
+	// decision read as modified.
 	if pcfTc.TcId != ctxtTc.TcId ||
-		pcfTc.FlowStatus != ctxtTc.FlowStatus ||
-		pcfTc.MuteNotif != ctxtTc.MuteNotif ||
-		pcfTc.TrafficSteeringPolIdDl != ctxtTc.TrafficSteeringPolIdDl ||
-		pcfTc.TrafficSteeringPolIdUl != ctxtTc.TrafficSteeringPolIdUl {
+		!sameValue(pcfTc.FlowStatus, ctxtTc.FlowStatus) ||
+		!sameValue(pcfTc.MuteNotif, ctxtTc.MuteNotif) ||
+		!sameNullable(pcfTc.TrafficSteeringPolIdDl, ctxtTc.TrafficSteeringPolIdDl) ||
+		!sameNullable(pcfTc.TrafficSteeringPolIdUl, ctxtTc.TrafficSteeringPolIdUl) {
 		return true
 	}
 
@@ -83,7 +99,7 @@ func GetTCDataChanges(pcfTc, ctxtTc *models.TrafficControlData) bool {
 		return true
 	}
 
-	if !compareUpPathChgEvent(pcfTc.UpPathChgEvent, ctxtTc.UpPathChgEvent) {
+	if !compareUpPathChgEvent(pcfTc.UpPathChgEvent.Get(), ctxtTc.UpPathChgEvent.Get()) {
 		return true
 	}
 
@@ -111,7 +127,7 @@ func compareRouteToLocations(a, b []models.RouteToLocation) bool {
 	for i := range a {
 		if a[i].Dnai != b[i].Dnai ||
 			a[i].RouteProfId != b[i].RouteProfId ||
-			!compareRouteInformation(a[i].RouteInfo, b[i].RouteInfo) {
+			!compareRouteInformation(a[i].RouteInfo.Get(), b[i].RouteInfo.Get()) {
 			return false
 		}
 	}
@@ -141,8 +157,4 @@ func compareUpPathChgEvent(a, b *models.UpPathChgEvent) bool {
 	return a.NotificationUri == b.NotificationUri &&
 		a.NotifCorreId == b.NotifCorreId &&
 		a.DnaiChgType == b.DnaiChgType
-}
-
-func GetTcDataFromPolicyDecision(smPolicyDecision *models.SmPolicyDecision, refTcData string) *models.TrafficControlData {
-	return smPolicyDecision.TraffContDecs[refTcData]
 }

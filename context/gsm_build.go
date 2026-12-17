@@ -15,7 +15,9 @@ import (
 	"github.com/omec-project/nas/v2/nasConvert"
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/nas/v2/nasType"
+	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/factory"
+	"github.com/omec-project/smf/nasconv"
 	"github.com/omec-project/smf/qos"
 	errors "github.com/omec-project/smf/smferrors"
 )
@@ -24,10 +26,15 @@ const (
 	PTI uint8 = 0 // indicates that the request is initiated by the core network.
 )
 
-type AuthorizedQosRules struct {
-	Iei    uint8
-	Len    uint16
-	Buffer []uint8
+// sessionAmbrForNas encodes a session AMBR for the UE. nasconv.ModelsToSessionAMBR reads it with
+// the parser the user plane's and the gNB's converters use, so a direction it cannot read -- "10",
+// with no unit, which a policy can carry -- is encoded as a rate of zero, which is what the user
+// plane and the gNB are given for the same string, and a fractional one such as "1.5 Mbps" is
+// encoded as the rate they are given. Refusing the message instead would be worse: the
+// Session-AMBR is mandatory in the accept, and its caller logs a build failure and sends the
+// transfer without it.
+func sessionAmbrForNas(ambr *models.Ambr) nasType.SessionAMBR {
+	return nasconv.ModelsToSessionAMBR(ambr)
 }
 
 func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error) {
@@ -38,7 +45,14 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	m.PDUSessionEstablishmentAccept = nasMessage.NewPDUSessionEstablishmentAccept(0x0)
 	pDUSessionEstablishmentAccept := m.PDUSessionEstablishmentAccept
 
-	sessRule := smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule
+	// Read defensively: every field on the way here can be absent, and the accept is built after
+	// the user plane, so a session that got this far with no session rule is one whose build was
+	// refused and carried on anyway. Dereferencing blindly turns that into a panic in a builder
+	// that cannot say what went wrong.
+	sessRule := smContext.SelectedSessionRule()
+	if sessRule == nil || sessRule.AuthSessAmbr == nil {
+		return nil, fmt.Errorf("no active session rule for UE [%s]: the establishment accept carries no Session-AMBR", smContext.Supi)
+	}
 
 	pDUSessionEstablishmentAccept.SetPDUSessionID(uint8(smContext.PDUSessionID))
 	pDUSessionEstablishmentAccept.SetMessageType(nas.MsgTypePDUSessionEstablishmentAccept)
@@ -52,7 +66,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	pDUSessionEstablishmentAccept.SetPDUSessionType(smContext.SelectedPDUSessionType)
 
 	pDUSessionEstablishmentAccept.SetSSCMode(1)
-	pDUSessionEstablishmentAccept.SessionAMBR = nasConvert.ModelsToSessionAMBR(sessRule.AuthSessAmbr)
+	pDUSessionEstablishmentAccept.SessionAMBR = sessionAmbrForNas(sessRule.AuthSessAmbr)
 	pDUSessionEstablishmentAccept.SessionAMBR.SetLen(uint8(len(pDUSessionEstablishmentAccept.SessionAMBR.Octet)))
 
 	qoSRules := qos.BuildQosRules(smContext.SmPolicyUpdates[0])
@@ -86,7 +100,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 
 	var sd [3]uint8
 
-	if byteArray, err := hex.DecodeString(smContext.Snssai.Sd); err != nil {
+	if byteArray, err := hex.DecodeString(smContext.Snssai.GetSd()); err != nil {
 		return nil, err
 	} else {
 		copy(sd[:], byteArray)
@@ -102,7 +116,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 	pDUSessionEstablishmentAccept.DNN.SetLen(uint8(len(dnn)))
 	pDUSessionEstablishmentAccept.SetDNN(dnn)
 
-	if smContext.ProtocolConfigurationOptions.DNSIPv4Request || smContext.ProtocolConfigurationOptions.DNSIPv6Request || smContext.ProtocolConfigurationOptions.IPv4LinkMTURequest {
+	if smContext.ProtocolConfigurationOptions.DNSIPv4Request || smContext.ProtocolConfigurationOptions.DNSIPv6Request || smContext.ProtocolConfigurationOptions.IPv4LinkMTURequest || smContext.ProtocolConfigurationOptions.PCSCFIPv4Request {
 		pDUSessionEstablishmentAccept.ExtendedProtocolConfigurationOptions = nasType.NewExtendedProtocolConfigurationOptions(
 			nasMessage.PDUSessionEstablishmentAcceptExtendedProtocolConfigurationOptionsType,
 		)
@@ -112,7 +126,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 		if smContext.ProtocolConfigurationOptions.DNSIPv4Request {
 			err := protocolConfigurationOptions.AddDNSServerIPv4Address(smContext.DNNInfo.DNS.IPv4Addr)
 			if err != nil {
-				smContext.SubGsmLog.Warnln("Error while adding DNS IPv4 Addr: ", err)
+				smContext.SubGsmLog.Warnln("error while adding DNS IPv4 Addr:", err)
 			}
 		}
 
@@ -120,7 +134,7 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 		if smContext.ProtocolConfigurationOptions.DNSIPv6Request {
 			err := protocolConfigurationOptions.AddDNSServerIPv6Address(smContext.DNNInfo.DNS.IPv6Addr)
 			if err != nil {
-				smContext.SubGsmLog.Warnln("Error while adding DNS IPv6 Addr: ", err)
+				smContext.SubGsmLog.Warnln("error while adding DNS IPv6 Addr:", err)
 			}
 		}
 
@@ -128,24 +142,25 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 		if smContext.ProtocolConfigurationOptions.IPv4LinkMTURequest {
 			err := protocolConfigurationOptions.AddIPv4LinkMTU(smContext.DNNInfo.MTU)
 			if err != nil {
-				smContext.SubGsmLog.Warnln("Error while adding MTU: ", err)
+				smContext.SubGsmLog.Warnln("error while adding MTU:", err)
 			}
 		}
 
 		// IPv4 P-CSCF
 		if smContext.ProtocolConfigurationOptions.PCSCFIPv4Request {
 			pcsfIpStr := factory.SmfConfig.Configuration.PCSCFInfo.IPv4Addr
-			smContext.SubGsmLog.Infof("PCSCF Info from configuration: ", pcsfIpStr)
-			smContext.SubGsmLog.Infof("PCSCF Info: ", smfContext.PCSCFInfo)
-			if smfContext.PCSCFInfo.IPv4Addr != "" {
-				pcsfIpStr = smfContext.PCSCFInfo.IPv4Addr
+			smContext.SubGsmLog.Infof("PCSCF Info from configuration: %v", pcsfIpStr)
+			smContext.SubGsmLog.Infof("PCSCF Info: %v", SMF_Self().PCSCFInfo)
+			pcscfInfo := SMF_Self().PCSCFInfo
+			if pcscfInfo.IPv4Addr != "" {
+				pcsfIpStr = pcscfInfo.IPv4Addr
 			} else {
-				smContext.SubGsmLog.Warn("PCSCFInfo.IPv4Addr is empty in smfContext, using config fallback")
+				smContext.SubGsmLog.Warn("PCSCFInfo.IPv4Addr is empty in global SMF context, using config fallback")
 			}
-			smContext.SubGsmLog.Infof("PCSCF Ip: ", pcsfIpStr)
-			pcscfIP := net.ParseIP(pcsfIpStr)
+			smContext.SubGsmLog.Infof("PCSCF Ip: %v", pcsfIpStr)
+			pcscfIP := net.ParseIP(pcsfIpStr).To4()
 			if pcscfIP == nil {
-				smContext.SubGsmLog.Warnln("Invalid P-CSCF IP address")
+				smContext.SubGsmLog.Warnln("Invalid P-CSCF IPv4 address")
 			} else {
 				err := protocolConfigurationOptions.AddPCSCFIPv4Address(pcscfIP)
 				if err != nil {
@@ -153,7 +168,6 @@ func BuildGSMPDUSessionEstablishmentAccept(smContext *SMContext) ([]byte, error)
 				}
 			}
 		}
-
 		pcoContents := protocolConfigurationOptions.Marshal()
 		pcoContentsLength := len(pcoContents)
 		pDUSessionEstablishmentAccept.
@@ -181,7 +195,16 @@ func BuildGSMPDUSessionEstablishmentReject(smContext *SMContext, cause uint8) ([
 	return m.PlainNasEncode()
 }
 
-/*func BuildGSMPDUSessionModificationReject(smContext *SMContext, cause uint8) ([]byte, error) {
+// BuildGSMPDUSessionModificationRejectWithCause builds a PDU SESSION MODIFICATION REJECT for a
+// modification the network will not perform.
+//
+// 3GPP Reference: TS 24.501 subclause 8.3.8.
+//
+// The PDU session identity and the PTI are taken from the request rather than from the SM context.
+// The identity may not match the context at all — that is one of the reasons for refusing — and
+// the PTI identifies the UE's procedure, so echoing the context's value would leave the UE unable
+// to match the reject to what it asked for.
+func BuildGSMPDUSessionModificationRejectWithCause(pduSessionID int32, pti uint8, cause string) ([]byte, error) {
 	m := nas.NewMessage()
 	m.GsmMessage = nas.NewGsmMessage()
 	m.GsmHeader.SetMessageType(nas.MsgTypePDUSessionModificationReject)
@@ -191,11 +214,16 @@ func BuildGSMPDUSessionEstablishmentReject(smContext *SMContext, cause uint8) ([
 
 	pDUSessionModificationReject.SetMessageType(nas.MsgTypePDUSessionModificationReject)
 	pDUSessionModificationReject.SetExtendedProtocolDiscriminator(nasMessage.Epd5GSSessionManagementMessage)
-	pDUSessionModificationReject.SetPDUSessionID(uint8(smContext.PDUSessionID))
-	pDUSessionModificationReject.SetCauseValue(cause)
+	pDUSessionModificationReject.SetPDUSessionID(uint8(pduSessionID))
+	pDUSessionModificationReject.SetPTI(pti)
+	pDUSessionModificationReject.SetCauseValue(errors.ErrorCause[cause])
 
+	// No Back-off timer value IE. TS 24.501 subclause 6.4.2.4.3 item a has the UE fall back to its
+	// configured SM Retry Timer, or 12 minutes, when the network sends #32 without one — which is
+	// the behaviour wanted here. Sending the IE would also require the Re-attempt indicator to be
+	// meaningful, and neither is mandatory.
 	return m.PlainNasEncode()
-}*/
+}
 
 func BuildGSMPDUSessionReleaseCommand(smContext *SMContext) ([]byte, error) {
 	m := nas.NewMessage()
@@ -245,8 +273,11 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 		smContext.SmPolicyUpdates[0].SessRuleUpdate != nil &&
 		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule != nil &&
 		smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr != nil {
-		modAmbr := nasConvert.ModelsToSessionAMBR(smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr)
+		modAmbr := sessionAmbrForNas(smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule.AuthSessAmbr)
 		pDUSessionModificationCommand.SessionAMBR = &modAmbr
+		// Optional here, so it carries its IEI; the converter builds the establishment accept's
+		// mandatory one, which has none, and the IE went out unidentified.
+		pDUSessionModificationCommand.SessionAMBR.SetIei(nasMessage.PDUSessionModificationCommandSessionAMBRType)
 		pDUSessionModificationCommand.SessionAMBR.SetLen(uint8(len(pDUSessionModificationCommand.SessionAMBR.Octet)))
 
 		smContext.SubGsmLog.Infof("Session-AMBR set for PDU Session Modification Command")
@@ -255,25 +286,33 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 	// ===============================
 	// Build Authorized QoS Flow Descriptions
 	// ===============================
-	authQfd := qos.BuildAuthorizedQosFlowDescriptions(smContext.SmPolicyUpdates[0])
-	if pDUSessionModificationCommand.AuthorizedQosFlowDescriptions == nil {
-		pDUSessionModificationCommand.AuthorizedQosFlowDescriptions = nasType.NewAuthorizedQosFlowDescriptions(
-			nasMessage.PDUSessionModificationCommandAuthorizedQosFlowDescriptionsType)
+	// Only when there is one to describe. The IE has a minimum length (TS 24.501 subclause
+	// 9.11.4.12), and a Command carrying it empty is one a UE discards without answering.
+	if len(smContext.SmPolicyUpdates) > 0 {
+		authQfd := qos.BuildAuthorizedQosFlowDescriptions(smContext.SmPolicyUpdates[0])
+		if authQfd.IsEmpty() {
+			smContext.SubGsmLog.Infof("no QoS flow descriptions to authorize; leaving the IE out")
+		} else {
+			if pDUSessionModificationCommand.AuthorizedQosFlowDescriptions == nil {
+				pDUSessionModificationCommand.AuthorizedQosFlowDescriptions = nasType.NewAuthorizedQosFlowDescriptions(
+					nasMessage.PDUSessionModificationCommandAuthorizedQosFlowDescriptionsType)
+			}
+			pDUSessionModificationCommand.AuthorizedQosFlowDescriptions.SetLen(authQfd.IeLen)
+			pDUSessionModificationCommand.SetQoSFlowDescriptions(authQfd.Content)
+		}
 	}
-	pDUSessionModificationCommand.AuthorizedQosFlowDescriptions.SetLen(authQfd.IeLen)
-	pDUSessionModificationCommand.AuthorizedQosFlowDescriptions.SetQoSFlowDescriptions(authQfd.Content)
 
 	// ===============================
 	// Build Authorized QoS Rules
 	// ===============================
 	if len(smContext.SmPolicyUpdates) > 0 {
-		qoSRules := qos.BuildQosRulespdumod(smContext.SmPolicyUpdates[0])
+		qoSRules := qos.BuildQosRulesPDUMod(smContext.SmPolicyUpdates[0])
 
 		for _, r := range qoSRules {
 			smContext.SubGsmLog.Debugf("Built QoS Rule ID: %d, QFI: %d, PF Count: %d",
 				r.Identifier, r.QFI, len(r.PacketFilterList))
 			for _, pf := range r.PacketFilterList {
-				smContext.SubGsmLog.Debugf("PF ID: %d, Dir: %d, Content: %s",
+				smContext.SubGsmLog.Debugf("PF ID: %d, Dir: %d, Content: %v",
 					pf.Identifier, pf.Direction, pf.Content)
 			}
 		}
@@ -294,10 +333,10 @@ func BuildGSMPDUSessionModificationCommand(smContext *SMContext) ([]byte, error)
 				nas.MsgTypePDUSessionModificationCommand)
 			pDUSessionModificationCommand.AuthorizedQosRules.SetIei(0x7A)
 			pDUSessionModificationCommand.AuthorizedQosRules.SetLen(uint16(len(qosRulesBytes)))
-			pDUSessionModificationCommand.AuthorizedQosRules.SetQosRule(qosRulesBytes)
+			pDUSessionModificationCommand.SetQosRule(qosRulesBytes)
 
 			smContext.SubGsmLog.Debugf("AuthorizedQoS IE len: %d", pDUSessionModificationCommand.AuthorizedQosRules.GetLen())
-			smContext.SubGsmLog.Debugf("AuthorizedQoS IE hex: %x", pDUSessionModificationCommand.AuthorizedQosRules.GetQosRule())
+			smContext.SubGsmLog.Debugf("AuthorizedQoS IE hex: %x", pDUSessionModificationCommand.GetQosRule())
 		}
 	}
 
@@ -348,9 +387,4 @@ func BuildGSMPDUSessionReleaseRejectWithCause(smContext *SMContext, pduSessionID
 	uint8Cause := errors.ErrorCause[cause]
 	pDUSessionReleaseRejectWithCause.SetCauseValue(uint8Cause)
 	return m.PlainNasEncode()
-}
-
-func (a *AuthorizedQosRules) SetQosRule(qosRule []uint8) {
-	a.Buffer = make([]byte, len(qosRule)) // fresh buffer
-	copy(a.Buffer, qosRule)
 }

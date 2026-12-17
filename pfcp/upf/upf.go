@@ -11,60 +11,104 @@ import (
 
 	"github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/logger"
-	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/pfcp/message"
-	pfcp_message "github.com/wmnsk/go-pfcp/message"
 )
 
 const (
 	maxHeartbeatRetry        = 3  // sec
 	maxHeartbeatInterval     = 10 // sec
 	maxUpfProbeRetryInterval = 10 // sec
+	// associationSetupTimeout bounds how long a UPF may sit in AssociatedSettingUp: neither
+	// this loop nor the heartbeat loop acts on that state, so a lost or delayed Association
+	// Setup Response would otherwise strand the UPF there forever.
+	associationSetupTimeout = 20 * time.Second
 )
 
-func InitPfcpHeartbeatRequest(userplane *context.UserPlaneInformation) {
+func InitPfcpHeartbeatRequest() {
 	// Iterate through all UPFs and send heartbeat to active UPFs
 	for {
 		time.Sleep(maxHeartbeatInterval * time.Second)
-		for _, upf := range userplane.UPFs {
-			upf.UPF.UpfLock.RLock()
-			status := upf.UPF.UPFStatus
-			nHB := upf.UPF.NHeartBeat
-			upf.UPF.UpfLock.RUnlock()
-			if (status == context.AssociatedSetUpSuccess) && nHB < maxHeartbeatRetry {
-				err := message.SendHeartbeatRequest(upf.NodeID, upf.Port) // needs lock in sync rsp(adapter mode)
-				if err != nil {
-					logger.PfcpLog.Errorf("send pfcp heartbeat request failed: %v for UPF[%v, %v]: ", err, upf.NodeID, upf.NodeID.ResolveNodeIdToIp())
-				} else {
-					upf.UPF.UpfLock.Lock()
-					upf.UPF.NHeartBeat++
-					upf.UPF.UpfLock.Unlock()
-				}
-			} else if nHB == maxHeartbeatRetry {
-				logger.PfcpLog.Errorf("pfcp heartbeat failure for UPF: [%v]", upf.NodeID)
-				heartbeatRequest := pfcp_message.HeartbeatRequest{}
-				metrics.IncrementN4MsgStats(context.SMF_Self().NfInstanceID, heartbeatRequest.MessageTypeName(), "Out", "Failure", "Timeout")
-				upf.UPF.UpfLock.Lock()
-				upf.UPF.UPFStatus = context.NotAssociated
-				upf.UPF.UpfLock.Unlock()
-			}
+		heartbeatAll()
+	}
+}
+
+// heartbeatAll is one round of the heartbeat loop. It covers every UPF the SMF holds a record
+// for, not only the configured ones: TS 29.244 clause 5.8.2 has the CP function check a UP
+// function's responsiveness for as long as their association is established, and leaving the
+// configuration does not end the association. A UPF that hears nothing from the SMF drops the
+// association after its own read timeout, together with every session on it, so going quiet
+// while the configuration is empty, or omits the UPF, loses state it may be about to use again.
+// heartbeatUpf skips records that are not associated.
+func heartbeatAll() {
+	for _, upf := range context.RegisteredUPFs() {
+		heartbeatUpf(upf)
+	}
+}
+
+// heartbeatUpf is one heartbeat for one user plane, split out of the loop as probeUpf is so that
+// what it counts can be tested.
+func heartbeatUpf(upf *context.UPF) {
+	upf.UpfLock.Lock()
+	defer upf.UpfLock.Unlock()
+
+	if (upf.UPFStatus == context.AssociatedSetUpSuccess) && upf.NHeartBeat < maxHeartbeatRetry {
+		err := message.SendHeartbeatRequest(upf.NodeID, upf.Port) // needs lock in sync rsp(adapter mode)
+		if err != nil {
+			logger.PfcpLog.Errorf("send pfcp heartbeat request failed: %v for UPF[%v, %v]: ", err, upf.NodeID, upf.NodeID.ResolveNodeIdToIp())
+		}
+
+		// Counted whether or not the send succeeded. NHeartBeat is the number of heartbeats this
+		// user plane has not answered -- each response resets it -- and a heartbeat that could not
+		// be delivered is one it has not answered. Counting only successful sends meant a user
+		// plane behind an adapter that was down, or refusing, never reached the limit, and was
+		// never declared lost however long it stayed unreachable.
+		upf.NHeartBeat++
+	} else if upf.NHeartBeat == maxHeartbeatRetry {
+		// No N4 "Out/Failure" is counted here: this branch sends nothing, and each heartbeat that
+		// actually failed to send -- synchronously (reportSendFailure) or asynchronously (the
+		// startTxLifeCycle fallback) -- is already counted once by the layer that sent it. Counting
+		// again here, for a send that did not happen, recorded one more failure than there were
+		// heartbeats. The UPF is still declared lost; that transition is an association-state change,
+		// not a send, so it is logged rather than booked against the send-failure metric.
+		logger.PfcpLog.Errorf("pfcp heartbeat failure for UPF: [%v]", upf.NodeID)
+		upf.UPFStatus = context.NotAssociated
+	}
+}
+
+func ProbeInactiveUpfs() {
+	// Iterate through all UPFs and send PFCP request to inactive UPFs
+	for {
+		time.Sleep(maxUpfProbeRetryInterval * time.Second)
+		upfs := context.SMF_Self().UserPlaneInformation
+		if upfs == nil {
+			continue
+		}
+		for _, upf := range upfs.UPFs {
+			probeUpf(upf)
 		}
 	}
 }
 
-func ProbeInactiveUpfs(upfs *context.UserPlaneInformation) {
-	// Iterate through all UPFs and send PFCP request to inactive UPFs
-	for {
-		time.Sleep(maxUpfProbeRetryInterval * time.Second)
-		for _, upf := range upfs.UPFs {
-			upf.UPF.UpfLock.Lock()
-			if upf.UPF.UPFStatus == context.NotAssociated {
-				err := message.SendPfcpAssociationSetupRequest(upf.NodeID, upf.Port)
-				if err != nil {
-					logger.PfcpLog.Errorf("send pfcp association setup request failed: %v ", err)
-				}
-			}
-			upf.UPF.UpfLock.Unlock()
+// probeUpf resets a UPF stuck in AssociatedSettingUp past associationSetupTimeout, then (re)sends
+// the PFCP Association Setup Request for any UPF that is still not associated. On a successful
+// send it marks the UPF AssociatedSettingUp with a fresh AssociationSetupSentAt, so a retry issued
+// from here is covered by the same timeout as one issued from service.Start, instead of relying on
+// the next probe interval to notice a send that never got a response.
+func probeUpf(upNode *context.UPNode) {
+	upNode.UPF.UpfLock.Lock()
+	defer upNode.UPF.UpfLock.Unlock()
+
+	if upNode.UPF.UPFStatus == context.AssociatedSettingUp &&
+		time.Since(upNode.UPF.AssociationSetupSentAt) > associationSetupTimeout {
+		logger.PfcpLog.Warnf("pfcp association setup response never arrived for UPF[%v]; retrying", upNode.NodeID)
+		upNode.UPF.UPFStatus = context.NotAssociated
+	}
+	if upNode.UPF.UPFStatus == context.NotAssociated {
+		if err := message.SendPfcpAssociationSetupRequest(upNode.NodeID, upNode.Port); err != nil {
+			logger.PfcpLog.Errorf("send pfcp association setup request failed: %v ", err)
+			return
 		}
+		upNode.UPF.UPFStatus = context.AssociatedSettingUp
+		upNode.UPF.AssociationSetupSentAt = time.Now()
 	}
 }

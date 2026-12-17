@@ -5,12 +5,14 @@
 package qos_test
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/qos"
-	"github.com/stretchr/testify/require"
 )
+
+const testQosData1 = "QosData1"
 
 var flowDesc = []string{
 	"permit out ip from 1.1.1.1 1000 to 2.2.2.2 2000",
@@ -40,14 +42,14 @@ func TestGetPfContent(t *testing.T) {
 
 func TestBuildQosRules(t *testing.T) {
 	// make SM Policy Decision
-	smPolicyDecision := &models.SmPolicyDecision{}
+	smPolicyDecision := models.NewSmPolicyDecision()
 
 	// make Sm ctxt Policy Data
 	smCtxtPolData := &qos.SmCtxtPolicyData{}
 
-	smPolicyDecision.PccRules = makeSamplePccRules()
-	smPolicyDecision.QosDecs = makeSampleQosData()
-	smPolicyDecision.SessRules = makeSampleSessionRule()
+	smPolicyDecision.SetPccRules(makeSamplePccRules())
+	smPolicyDecision.SetQosDecs(*makeSampleQosData())
+	smPolicyDecision.SetSessRules(*makeSampleSessionRule())
 
 	smPolicyUpdates := qos.BuildSmPolicyUpdate(smCtxtPolData, smPolicyDecision)
 
@@ -55,10 +57,10 @@ func TestBuildQosRules(t *testing.T) {
 
 	t.Logf("QosRules: %v", qosRules)
 
-	if bytes, err := qosRules.MarshalBinary(); err != nil {
+	if data, err := qosRules.MarshalBinary(); err != nil {
 		t.Logf("marshal Error: %v", err.Error())
 	} else {
-		t.Logf("encoded Bytes: %v", bytes)
+		t.Logf("encoded Bytes: %v", data)
 		expectedBytes := []byte{
 			0x01, 0x00, 0x13,
 			0x32, 0x31, 0x06,
@@ -69,103 +71,102 @@ func TestBuildQosRules(t *testing.T) {
 			0x40, 0x0f, 0xa0,
 			0xc8, 0x05,
 		}
-		require.Equal(t, expectedBytes, bytes)
+		if !bytes.Equal(data, expectedBytes) {
+			t.Fatalf("Content mismatch. got = %v, want = %v", data, expectedBytes)
+		}
+	}
+}
+
+func TestBuildAddQoSRuleFromPccRuleNilQosData(t *testing.T) {
+	pccRule := models.NewPccRule("1")
+	pccRule.SetPrecedence(1)
+
+	if rule := qos.BuildAddQoSRuleFromPccRule(pccRule, nil, qos.OperationCodeCreateNewQoSRule); rule != nil {
+		t.Fatal("expected nil QoS rule when QoS data is missing")
+	}
+}
+
+func TestBuildQosRules_SkipsPccRuleWithoutRefQosData(t *testing.T) {
+	var pccRule models.PccRule
+	pccRule.SetPccRuleId("missing-qos-ref")
+	pccRule.SetPrecedence(1)
+	smPolicyDecision := models.NewSmPolicyDecision()
+	smPolicyDecision.SetPccRules(map[string]*models.PccRule{"missing-qos-ref": &pccRule})
+	smPolicyUpdates := qos.BuildSmPolicyUpdate(&qos.SmCtxtPolicyData{}, smPolicyDecision)
+
+	if got := qos.BuildQosRules(smPolicyUpdates); len(got) != 0 {
+		t.Fatalf("expected no QoS rules, got %+v", got)
 	}
 }
 
 func makeSamplePccRules() map[string]*models.PccRule {
-	pccRule1 := models.PccRule{
-		PccRuleId:  "1",
-		Precedence: 200,
-		RefQosData: []string{"QosData1"},
-		FlowInfos:  make([]models.FlowInformation, 0),
-	}
+	var pccRule1 models.PccRule
+	pccRule1.SetPccRuleId("1")
+	pccRule1.SetPrecedence(200)
+	pccRule1.SetRefQosData([]string{testQosData1})
+	pccRule1.SetFlowInfos(make([]models.FlowInformation, 0))
+	var flowInfo1 models.FlowInformation
+	flowInfo1.SetFlowDescription("permit out ip from 1.1.1.1 1000 to 2.2.2.2 2000")
+	flowInfo1.SetPackFiltId("1")
+	flowInfo1.SetPacketFilterUsage(true)
+	flowInfo1.SetFlowDirection(models.FLOWDIRECTIONRM_BIDIRECTIONAL)
+	var flowInfo2 models.FlowInformation
+	flowInfo2.SetFlowDescription("permit out ip from 3.3.3.3 3000 to 4.4.4.4 4000")
+	flowInfo2.SetPackFiltId("2")
+	flowInfo2.SetPacketFilterUsage(true)
+	flowInfo2.SetFlowDirection(models.FLOWDIRECTIONRM_BIDIRECTIONAL)
 
-	flowInfos := []models.FlowInformation{
-		{
-			FlowDescription:   "permit out ip from 1.1.1.1 1000 to 2.2.2.2 2000",
-			PackFiltId:        "1",
-			PacketFilterUsage: true,
-			FlowDirection:     models.FlowDirectionRm_BIDIRECTIONAL,
-		},
-		{
-			FlowDescription:   "permit out ip from 3.3.3.3 3000 to 4.4.4.4 4000",
-			PackFiltId:        "2",
-			PacketFilterUsage: true,
-			FlowDirection:     models.FlowDirectionRm_BIDIRECTIONAL,
-		},
-	}
-
-	pccRule1.FlowInfos = append(pccRule1.FlowInfos, flowInfos...)
+	pccRule1.SetFlowInfos([]models.FlowInformation{flowInfo1, flowInfo2})
 
 	return map[string]*models.PccRule{"PccRule1": &pccRule1}
 }
 
-func makeSampleQosData() map[string]*models.QosData {
-	qosData1 := models.QosData{
-		QosId:                "5",
-		Var5qi:               5,
-		MaxbrUl:              "101 Mbps",
-		MaxbrDl:              "201 Mbps",
-		GbrUl:                "11 Mbps",
-		GbrDl:                "21 Mbps",
-		PriorityLevel:        5,
-		DefQosFlowIndication: true,
+func makeSampleQosData() *map[string]*models.QosData {
+	qosData1 := models.NewQosData("5")
+	qosData1.SetVar5qi(5)
+	qosData1.SetMaxbrUl("101 Mbps")
+	qosData1.SetMaxbrDl("201 Mbps")
+	qosData1.SetGbrUl("11 Mbps")
+	qosData1.SetGbrDl("21 Mbps")
+	qosData1.SetPriorityLevel(5)
+	qosData1.SetDefQosFlowIndication(true)
+
+	qosDataMap := map[string]*models.QosData{
+		testQosData1: qosData1,
 	}
 
-	/*
-		qosData2 := models.QosData{
-			QosId:                "QosData2",
-			Var5qi:               3,
-			MaxbrUl:              "301 Mbps",
-			MaxbrDl:              "401 Mbps",
-			GbrUl:                "31 Mbps",
-			GbrDl:                "41 Mbps",
-			PriorityLevel:        3,
-			DefQosFlowIndication: false,
-		}
-	*/
-
-	return map[string]*models.QosData{
-		"QosData1": &qosData1,
-		//		"QosData2": &qosData2,
-	}
+	return &qosDataMap
 }
 
-func makeSampleSessionRule() map[string]*models.SessionRule {
-	sessRule1 := models.SessionRule{
-		AuthSessAmbr: &models.Ambr{
-			Uplink:   "77 Mbps",
-			Downlink: "99 Mbps",
-		},
-		AuthDefQos: &models.AuthorizedDefaultQos{
-			Var5qi: 9,
-			Arp: &models.Arp{
-				PriorityLevel: 8,
-				PreemptCap:    models.PreemptionCapability_MAY_PREEMPT,
-				PreemptVuln:   models.PreemptionVulnerability_NOT_PREEMPTABLE,
-			},
-			PriorityLevel: 8,
-		},
-	}
-	sessRule2 := models.SessionRule{
-		AuthSessAmbr: &models.Ambr{
-			Uplink:   "55 Mbps",
-			Downlink: "33 Mbps",
-		},
-		AuthDefQos: &models.AuthorizedDefaultQos{
-			Var5qi: 8,
-			Arp: &models.Arp{
-				PriorityLevel: 7,
-				PreemptCap:    models.PreemptionCapability_MAY_PREEMPT,
-				PreemptVuln:   models.PreemptionVulnerability_NOT_PREEMPTABLE,
-			},
-			PriorityLevel: 7,
-		},
+func makeSampleSessionRule() *map[string]*models.SessionRule {
+	arp1 := models.NewArpWithDefaults()
+	arp1.SetPriorityLevel(8)
+	arp1.SetPreemptCap(models.PREEMPTIONCAPABILITY_MAY_PREEMPT)
+	arp1.SetPreemptVuln(models.PREEMPTIONVULNERABILITY_NOT_PREEMPTABLE)
+	authorizedDefaultQos1 := models.NewAuthorizedDefaultQos()
+	authorizedDefaultQos1.SetVar5qi(9)
+	authorizedDefaultQos1.SetArp(*arp1)
+	authorizedDefaultQos1.SetPriorityLevel(8)
+	sessRule1 := models.NewSessionRuleWithDefaults()
+	sessRule1.SetAuthSessAmbr(*models.NewAmbr("77 Mbps", "99 Mbps"))
+	sessRule1.SetAuthDefQos(*authorizedDefaultQos1)
+
+	arp2 := models.NewArpWithDefaults()
+	arp2.SetPriorityLevel(7)
+	arp2.SetPreemptCap(models.PREEMPTIONCAPABILITY_MAY_PREEMPT)
+	arp2.SetPreemptVuln(models.PREEMPTIONVULNERABILITY_NOT_PREEMPTABLE)
+	authorizedDefaultQos2 := models.NewAuthorizedDefaultQos()
+	authorizedDefaultQos2.SetVar5qi(8)
+	authorizedDefaultQos2.SetArp(*arp2)
+	authorizedDefaultQos2.SetPriorityLevel(7)
+	sessRule2 := models.NewSessionRuleWithDefaults()
+	sessRule2.SetAuthSessAmbr(*models.NewAmbr("55 Mbps", "33 Mbps"))
+	sessRule2.SetAuthDefQos(*authorizedDefaultQos2)
+
+	sessionRuleMap := map[string]*models.SessionRule{
+		"SessRule1": sessRule1,
+		"SessRule2": sessRule2,
 	}
 
-	return map[string]*models.SessionRule{
-		"SessRule1": &sessRule1,
-		"SessRule2": &sessRule2,
-	}
+	return &sessionRuleMap
 }

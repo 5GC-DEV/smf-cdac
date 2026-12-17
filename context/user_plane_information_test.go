@@ -1,309 +1,226 @@
-// SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
-// Copyright 2019 free5GC.org
-//
+// SPDX-FileCopyrightText: 2025 Canonical Ltd
 // SPDX-License-Identifier: Apache-2.0
+//
 
-package context_test
+package context
 
 import (
-	"net"
+	"strconv"
 	"testing"
 
-	"github.com/omec-project/openapi/v2/models"
-	"github.com/omec-project/smf/context"
-	"github.com/omec-project/smf/factory"
-	"github.com/stretchr/testify/require"
+	"github.com/omec-project/openapi/v2/nfConfigApi"
 )
 
-var configuration = &factory.UserPlaneInformation{
-	UPNodes: map[string]factory.UPNode{
-		"GNodeB": {
-			Type:   "AN",
-			NodeID: "192.168.179.100",
-		},
-		"UPF1": {
-			Type:   "UPF",
-			NodeID: "192.168.179.1",
-			SNssaiInfos: []models.SnssaiUpfInfoItem{
-				{
-					SNssai: &models.Snssai{
-						Sst: 1,
-						Sd:  "112232",
-					},
-					DnnUpfInfoList: []models.DnnUpfInfoItem{
-						{Dnn: "internet"},
-					},
-				},
-				{
-					SNssai: &models.Snssai{
-						Sst: 1,
-						Sd:  "112235",
-					},
-					DnnUpfInfoList: []models.DnnUpfInfoItem{
-						{Dnn: "internet"},
-					},
-				},
-			},
-		},
-		"UPF2": {
-			Type:   "UPF",
-			NodeID: "192.168.179.2",
-			SNssaiInfos: []models.SnssaiUpfInfoItem{
-				{
-					SNssai: &models.Snssai{
-						Sst: 2,
-						Sd:  "112233",
-					},
-					DnnUpfInfoList: []models.DnnUpfInfoItem{
-						{Dnn: "internet"},
-					},
-				},
-			},
-		},
-		"UPF3": {
-			Type:   "UPF",
-			NodeID: "192.168.179.3",
-			SNssaiInfos: []models.SnssaiUpfInfoItem{
-				{
-					SNssai: &models.Snssai{
-						Sst: 3,
-						Sd:  "112234",
-					},
-					DnnUpfInfoList: []models.DnnUpfInfoItem{
-						{Dnn: "internet"},
-					},
-				},
-			},
-		},
-		"UPF4": {
-			Type:   "UPF",
-			NodeID: "192.168.179.4",
-			SNssaiInfos: []models.SnssaiUpfInfoItem{
-				{
-					SNssai: &models.Snssai{
-						Sst: 1,
-						Sd:  "112235",
-					},
-					DnnUpfInfoList: []models.DnnUpfInfoItem{
-						{Dnn: "internet"},
-					},
-				},
-			},
-		},
-	},
-	Links: []factory.UPLink{
-		{
-			A: "GNodeB",
-			B: "UPF1",
-		},
-		{
-			A: "UPF1",
-			B: "UPF2",
-		},
-		{
-			A: "UPF2",
-			B: "UPF3",
-		},
-		{
-			A: "UPF3",
-			B: "UPF4",
-		},
-	},
-}
-
-func TestNewUserPlaneInformation(t *testing.T) {
-	userplaneInformation := context.NewUserPlaneInformation(configuration)
-
-	require.NotNil(t, userplaneInformation.AccessNetwork["GNodeB"])
-
-	require.NotNil(t, userplaneInformation.UPFs["UPF1"])
-	require.NotNil(t, userplaneInformation.UPFs["UPF2"])
-	require.NotNil(t, userplaneInformation.UPFs["UPF3"])
-	require.NotNil(t, userplaneInformation.UPFs["UPF4"])
-
-	// check links
-	require.Contains(t, userplaneInformation.AccessNetwork["GNodeB"].Links, userplaneInformation.UPFs["UPF1"])
-	require.Contains(t, userplaneInformation.UPFs["UPF1"].Links, userplaneInformation.UPFs["UPF2"])
-	require.Contains(t, userplaneInformation.UPFs["UPF2"].Links, userplaneInformation.UPFs["UPF3"])
-	require.Contains(t, userplaneInformation.UPFs["UPF3"].Links, userplaneInformation.UPFs["UPF4"])
-}
-
-func TestGenerateDefaultPath(t *testing.T) {
-	configuration.Links = []factory.UPLink{
-		{
-			A: "GNodeB",
-			B: "UPF1",
-		},
-		{
-			A: "GNodeB",
-			B: "UPF2",
-		},
-		{
-			A: "GNodeB",
-			B: "UPF3",
-		},
-		{
-			A: "UPF1",
-			B: "UPF4",
-		},
+func makeTestSessionConfig(sliceName, mcc, mnc, sst, sd, dnn, ueSubnet, upfName string, gnbNames []string) nfConfigApi.SessionManagement {
+	sstParsed, err := strconv.ParseInt(sst, 10, 32)
+	if err != nil {
+		sstParsed = 1
 	}
+	sstUint := int32(sstParsed)
+	return nfConfigApi.SessionManagement{
+		SliceName: sliceName,
+		PlmnId:    nfConfigApi.PlmnId{Mcc: mcc, Mnc: mnc},
+		Snssai:    nfConfigApi.Snssai{Sst: sstUint, Sd: &sd},
+		IpDomain: []nfConfigApi.IpDomain{
+			{
+				DnnName:  dnn,
+				DnsIpv4:  "8.8.8.8",
+				UeSubnet: ueSubnet,
+				Mtu:      1400,
+			},
+		},
+		Upf: &nfConfigApi.Upf{
+			Hostname: upfName,
+			Port:     func() *int32 { p := int32(8805); return &p }(),
+		},
+		GnbNames: gnbNames,
+	}
+}
 
-	testCases := []struct {
-		param    *context.UPFSelectionParams
-		name     string
-		expected bool
+func TestBuildUserPlaneInformation_DefaultPathScenarios(t *testing.T) {
+	tests := []struct {
+		name       string
+		existing   *UserPlaneInformation
+		config     []nfConfigApi.SessionManagement
+		assertions func(t *testing.T, upi *UserPlaneInformation)
 	}{
 		{
-			name: "S-NSSAI 01112232 and DNN internet ok",
-			param: &context.UPFSelectionParams{
-				SNssai: &context.SNssai{
-					Sst: 1,
-					Sd:  "112232",
-				},
-				DnnList: []string{"internet"}, // Updated to use DnnList
+			name:     "Single slice basic default path",
+			existing: nil,
+			config: []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice1", "001", "02", "1", "010101", "internet", "10.0.0.0/24", "10.1.1.1", []string{testGnb1}),
 			},
-			expected: true,
+			assertions: func(t *testing.T, upi *UserPlaneInformation) {
+				if len(upi.DefaultUserPlanePath) == 0 {
+					t.Error("expected default user plane path to be set")
+				}
+			},
 		},
 		{
-			name: "S-NSSAI 02112233 and DNN internet ok",
-			param: &context.UPFSelectionParams{
-				SNssai: &context.SNssai{
-					Sst: 2,
-					Sd:  "112233",
-				},
-				DnnList: []string{"internet"}, // Updated to use DnnList
+			name:     "No AN nodes in config",
+			existing: nil,
+			config: []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice1", "002", "01", "2", "010101", "internet", "10.0.0.0/24", "10.1.1.1", []string{}),
 			},
-			expected: true,
+			assertions: func(t *testing.T, upi *UserPlaneInformation) {
+				if len(upi.AccessNetwork) != 0 {
+					t.Error("expected no AN nodes")
+				}
+			},
 		},
 		{
-			name: "S-NSSAI 03112234 and DNN internet ok",
-			param: &context.UPFSelectionParams{
-				SNssai: &context.SNssai{
-					Sst: 3,
-					Sd:  "112234",
-				},
-				DnnList: []string{"internet"}, // Updated to use DnnList
+			name:     "Multiple slices with overlapping gNBs",
+			existing: nil,
+			config: []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice1", "001", "01", "1", "010101", "internet", "10.0.0.0/24", "10.1.1.1", []string{testGnb1, testGnb2}),
+				makeTestSessionConfig("slice2", "001", "01", "1", "010102", "iot", "10.0.1.0/24", "10.1.1.2", []string{testGnb1}),
 			},
-			expected: true,
+			assertions: func(t *testing.T, upi *UserPlaneInformation) {
+				if _, ok := upi.AccessNetwork[testGnb1]; !ok {
+					t.Error("expected gnb1 to be in AccessNetwork")
+				}
+				if len(upi.UPFs) != 2 {
+					t.Errorf("expected 2 UPFs, got %d", len(upi.UPFs))
+				}
+				// A UPF serving two gNBs must be linked to both. Asserting only
+				// AccessNetwork membership left the link list unchecked, which
+				// is why this case did not catch gNB names collapsing onto one
+				// another when they failed to resolve.
+				if got := len(upi.UPNodes["10.1.1.1"].Links); got != 2 {
+					t.Errorf("len(UPNodes[10.1.1.1].Links) = %d, want 2", got)
+				}
+				if got := len(upi.UPNodes[testGnb1].Links); got != 2 {
+					t.Errorf("len(UPNodes[gnb1].Links) = %d, want 2", got)
+				}
+			},
 		},
 		{
-			name: "S-NSSAI 01112235 and DNN internet ok",
-			param: &context.UPFSelectionParams{
-				SNssai: &context.SNssai{
-					Sst: 1,
-					Sd:  "112235",
-				},
-				DnnList: []string{"internet"}, // Updated to use DnnList
+			name:     "DNNs are merged into the same SNSSAI entry",
+			existing: nil,
+			config: []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice1", "001", "01", "1", "010101", "internet", "10.0.0.0/24", "10.1.1.1", []string{testGnb1}),
+				makeTestSessionConfig("slice1", "001", "01", "1", "010101", "iot", "10.0.2.0/24", "10.1.1.1", []string{testGnb2}),
 			},
-			expected: true,
+			assertions: func(t *testing.T, upi *UserPlaneInformation) {
+				if len(upi.UPFs) != 1 {
+					t.Errorf("expected 1 UPF, got %d", len(upi.UPFs))
+				}
+				if len(upi.UPFs["10.1.1.1"].UPF.SNssaiInfos[0].DnnList) != 2 {
+					t.Errorf("expected 2 DNN entries for merged SNSSAI")
+				}
+			},
 		},
 		{
-			name: "S-NSSAI 01010203 and DNN internet fail",
-			param: &context.UPFSelectionParams{
-				SNssai: &context.SNssai{
-					Sst: 1,
-					Sd:  "010203",
-				},
-				DnnList: []string{"internet"}, // Updated to use DnnList
+			name:     "Invalid UPF hostname",
+			existing: nil,
+			config: []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice1", "001", "01", "1", "010101", "internet", "10.0.0.0/24", "invalid_host*name", []string{testGnb1}),
 			},
-			expected: false,
+			assertions: func(t *testing.T, upi *UserPlaneInformation) {
+				upf := upi.UPFs["invalid_host*name"]
+				if upf == nil || upf.NodeID.NodeIdType != NodeIdTypeFqdn {
+					t.Error("expected UPF NodeIdType to be FQDN for invalid hostname")
+				}
+			},
+		},
+		{
+			name: "Reusing existing UserPlaneInformation",
+			existing: BuildUserPlaneInformationFromSessionManagement(nil, []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice1", "001", "01", "1", "010101", "internet", "10.0.0.0/24", "10.1.1.1", []string{testGnb1}),
+			}),
+			config: []nfConfigApi.SessionManagement{
+				makeTestSessionConfig("slice2", "001", "01", "1", "010102", "iot", "10.0.1.0/24", "10.1.1.2", []string{testGnb2}),
+			},
+			assertions: func(t *testing.T, upi *UserPlaneInformation) {
+				if len(upi.UPFs) != 2 {
+					t.Errorf("expected 2 UPFs, got %d", len(upi.UPFs))
+				}
+				if _, ok := upi.UPFs["10.1.1.1"]; !ok {
+					t.Error("original UPF should still exist")
+				}
+			},
 		},
 	}
 
-	userplaneInformation := context.NewUserPlaneInformation(configuration)
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			pathExist := userplaneInformation.GenerateDefaultPath(tc.param)
-			require.Equal(t, tc.expected, pathExist)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			upi := BuildUserPlaneInformationFromSessionManagement(tt.existing, tt.config)
+			tt.assertions(t, upi)
 		})
 	}
 }
 
-func TestUpdateSmfUserPlaneNode_NodeIDChange(t *testing.T) {
-	upi := &context.UserPlaneInformation{
-		UPNodes:              make(map[string]*context.UPNode),
-		UPFs:                 make(map[string]*context.UPNode),
-		AccessNetwork:        make(map[string]*context.UPNode),
-		UPFIPToName:          make(map[string]string),
-		UPFsID:               make(map[string]string),
-		UPFsIPtoID:           make(map[string]string),
-		DefaultUserPlanePath: make(map[string][]*context.UPNode),
-	}
-
-	nodeID := context.NodeID{
-		NodeIdType:  context.NodeIdTypeIpv4Address,
-		NodeIdValue: []byte(net.ParseIP("1.2.3.4").To4()),
-	}
-
-	// Create an existing UPNode with a specific UPF instance
-	originalUPF := context.NewUPF(&nodeID, nil)
-	existingNode := &context.UPNode{
-		Type:   "UPF",
-		NodeID: nodeID,
-		Port:   1234,
-		UPF:    originalUPF,
-		Links: []*context.UPNode{
-			{
-				Type: context.UPNODE_AN,
-				NodeID: context.NodeID{
-					NodeIdType:  context.NodeIdTypeIpv4Address,
-					NodeIdValue: []byte(net.ParseIP("5.6.7.8").To4()),
-				},
-				Port: 0,
+// TestNodeInLinksDistinguishesUnresolvableFqdnNodes pins the behaviour that
+// link membership is decided by node identity rather than by a resolved
+// address.
+//
+// AN nodes carry the gNB name as an FQDN NodeID, and gNB names come from the
+// slice's site-info as configuration labels — they are not hostnames and do not
+// resolve. The previous implementation compared ResolveNodeIdToIp() strings, so
+// every unresolvable name collapsed to "0.0.0.0" and any two of them compared
+// equal: the second gNB was reported as already linked and its AN-UPF link was
+// silently dropped. It also paid a full DNS timeout per comparison, delaying
+// the SMF's PFCP association with the UPF.
+func TestNodeInLinksDistinguishesUnresolvableFqdnNodes(t *testing.T) {
+	fqdnNode := func(name string) *UPNode {
+		return &UPNode{
+			Type: UPNODE_AN,
+			NodeID: NodeID{
+				NodeIdType:  NodeIdTypeFqdn,
+				NodeIdValue: []byte(name),
 			},
-		},
+		}
 	}
 
-	upi.UPNodes["testNode"] = existingNode
+	gnb1 := fqdnNode(testGnb1)
+	gnb2 := fqdnNode(testGnb2)
+	links := []*UPNode{gnb1}
 
-	// Create a new UPNode with the same NodeID
-	newNode := &factory.UPNode{
-		Type:   "UPF",
-		NodeID: "1.2.3.4",
-		Port:   4321,
-		SNssaiInfos: []models.SnssaiUpfInfoItem{
-			{
-				SNssai: &models.Snssai{
-					Sst: 1,
-					Sd:  "112235",
-				},
-				DnnUpfInfoList: []models.DnnUpfInfoItem{
-					{Dnn: "internet2"},
-				},
-			},
-		},
+	if !nodeInLinks(links, gnb1) {
+		t.Error("nodeInLinks(links, gnb1) = false, want true: gnb1 is linked")
+	}
+	if nodeInLinks(links, gnb2) {
+		t.Error("nodeInLinks(links, gnb2) = true, want false: distinct gNB names must not collapse onto one another")
 	}
 
-	err := upi.UpdateSmfUserPlaneNode("testNode", newNode)
-	if err != nil {
-		t.Fatalf("Update failed: %v", err)
+	// A separately constructed value for the same gNB is the same node.
+	if !nodeInLinks(links, fqdnNode(testGnb1)) {
+		t.Error("nodeInLinks(links, equal-valued gnb1) = false, want true: membership is NodeID equality, not pointer identity")
+	}
+}
+
+// TestLinkUpfToGnbNodesLinksEveryGnb covers the user-visible consequence: a UPF
+// configured with several gNBs must end up linked to all of them.
+func TestLinkUpfToGnbNodesLinksEveryGnb(t *testing.T) {
+	gnbNames := []string{testGnb1, testGnb2, "gnb3"}
+	upi := &UserPlaneInformation{
+		UPNodes:       make(map[string]*UPNode),
+		AccessNetwork: make(map[string]*UPNode),
+	}
+	upf := &UPNode{Type: UPNODE_UPF, NodeID: NodeID{NodeIdType: NodeIdTypeFqdn, NodeIdValue: []byte("upf")}}
+	upi.UPNodes["upf"] = upf
+	for _, name := range gnbNames {
+		n := &UPNode{Type: UPNODE_AN, NodeID: NodeID{NodeIdType: NodeIdTypeFqdn, NodeIdValue: []byte(name)}}
+		upi.UPNodes[name] = n
+		upi.AccessNetwork[name] = n
 	}
 
-	updatedUPF := upi.UPNodes["testNode"].UPF
-	if updatedUPF != originalUPF {
-		t.Errorf("Expected UPF instance to remain unchanged, but it was recreated")
-	}
+	linkUpfToGnbNodes(upi, upf, gnbNames)
 
-	_, upfExists := upi.UPFs["testNode"]
-	require.True(t, upfExists)
-	if upi.UPFs["testNode"].UPF.SNssaiInfos[0].DnnList[0].Dnn != "internet2" {
-		t.Errorf("Expected UPF DNN to be updated")
+	if len(upf.Links) != len(gnbNames) {
+		t.Errorf("len(upf.Links) = %d, want %d: every configured gNB must be linked", len(upf.Links), len(gnbNames))
 	}
-
-	updatedUPNode, exists := upi.UPNodes["testNode"]
-	if !exists {
-		t.Errorf("Expected UPNode to exist")
+	// Compare the linked names directly rather than calling nodeInLinks, which
+	// is the function under test: against the unfixed implementation every
+	// unresolvable name compares equal, so using it as the oracle would report
+	// success for any set of links.
+	linked := make(map[string]bool, len(upf.Links))
+	for _, l := range upf.Links {
+		linked[string(l.NodeID.NodeIdValue)] = true
 	}
-
-	if updatedUPNode.Port != 4321 {
-		t.Errorf("Expected UPNode port to be updated")
-	}
-
-	if updatedUPNode.NodeID.ResolveNodeIdToIp().String() != "1.2.3.4" {
-		t.Errorf("Expected UPNode NodeID to be updated")
-	}
-
-	if updatedUPNode.Links[0].NodeID.ResolveNodeIdToIp().String() != "5.6.7.8" {
-		t.Errorf("Expected UPNode NodeID to be updated")
+	for _, name := range gnbNames {
+		if !linked[name] {
+			t.Errorf("gNB %s missing from upf.Links", name)
+		}
 	}
 }

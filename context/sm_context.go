@@ -15,9 +15,9 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
-	"github.com/omec-project/nas/v2/nasConvert"
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/Namf_Communication"
 	"github.com/omec-project/openapi/v2/Nnrf_NFDiscovery"
@@ -28,19 +28,22 @@ import (
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/msgtypes/svcmsgtypes"
+	"github.com/omec-project/smf/nasconv"
 	"github.com/omec-project/smf/qos"
 	errors "github.com/omec-project/smf/smferrors"
 	"github.com/omec-project/smf/transaction"
+	util "github.com/omec-project/smf/util"
 	"github.com/omec-project/util/httpwrapper"
 	mi "github.com/omec-project/util/metricinfo"
 	"go.uber.org/zap"
 )
 
 const (
-	CONNECTED               = "Connected"
-	DISCONNECTED            = "Disconnected"
-	IDLE                    = "Idle"
-	PDU_SESS_REL_CMD string = "PDUSessionReleaseCommand"
+	CONNECTED                  = "Connected"
+	DISCONNECTED               = "Disconnected"
+	IDLE                       = "Idle"
+	PDU_SESS_REL_CMD    string = "PDUSessionReleaseCommand"
+	PDU_SESS_REL_REJECT string = "PDUSessionReleaseReject"
 )
 
 var (
@@ -49,10 +52,7 @@ var (
 	seidSMContextMap sync.Map
 )
 
-var (
-	smContextCount  uint64
-	smContextActive uint64
-)
+var smContextActive uint64
 
 type SMContextState uint
 
@@ -74,23 +74,20 @@ func init() {
 }
 
 func incSMContextActive() uint64 {
-	atomic.AddUint64(&smContextActive, 1)
-	return smContextActive
+	// The add returns the new value. Reading the variable again is a plain load racing with every
+	// other caller's atomic store, and it can return a count from a different moment than the one
+	// this call produced.
+	return atomic.AddUint64(&smContextActive, 1)
 }
 
 func decSMContextActive() uint64 {
-	atomic.AddUint64(&smContextActive, ^uint64(0))
-	return smContextActive
-}
-
-func GetSMContextCount() uint64 {
-	atomic.AddUint64(&smContextCount, 1)
-	return smContextCount
+	return atomic.AddUint64(&smContextActive, ^uint64(0))
 }
 
 type UeIpAddr struct {
 	Ip          net.IP
 	UpfProvided bool
+	Static      bool // Ip was allocated from staticIpInfo; ask HasStaticUeIpAddr, which UpfProvided overrides
 }
 
 type SMContext struct {
@@ -106,23 +103,141 @@ type SMContext struct {
 	ServingNfId       string `json:"servingNfId,omitempty" yaml:"servingNfId" bson:"servingNfId,omitempty"`
 	SmStatusNotifyUri string `json:"smStatusNotifyUri,omitempty" yaml:"smStatusNotifyUri" bson:"smStatusNotifyUri,omitempty"`
 
-	UpCnxState         models.UpCnxState       `json:"upCnxState,omitempty" yaml:"upCnxState" bson:"upCnxState,omitempty"`
-	AMFProfile         models.NfProfile        `json:"amfProfile,omitempty" yaml:"amfProfile" bson:"amfProfile,omitempty"`
-	SelectedPCFProfile models.NfProfile        `json:"selectedPCFProfile,omitempty" yaml:"selectedPCFProfile" bson:"selectedPCFProfile,omitempty"`
-	AnType             models.AccessType       `json:"anType" yaml:"anType" bson:"anType"`
-	RatType            models.RatType          `json:"ratType,omitempty" yaml:"ratType" bson:"ratType,omitempty"`
-	PresenceInLadn     models.PresenceState    `json:"presenceInLadn,omitempty" yaml:"presenceInLadn" bson:"presenceInLadn,omitempty"` // ignore
-	HoState            models.HoState          `json:"hoState,omitempty" yaml:"hoState" bson:"hoState,omitempty"`
-	DnnConfiguration   models.DnnConfiguration `json:"dnnConfiguration,omitempty" yaml:"dnnConfiguration" bson:"dnnConfiguration,omitempty"` // ?
+	UpCnxState         models.UpCnxState         `json:"upCnxState,omitempty" yaml:"upCnxState" bson:"upCnxState,omitempty"`
+	AMFProfile         models.NFProfileDiscovery `json:"amfProfile,omitempty" yaml:"amfProfile" bson:"amfProfile,omitempty"`
+	SelectedPCFProfile models.NFProfileDiscovery `json:"selectedPCFProfile,omitempty" yaml:"selectedPCFProfile" bson:"selectedPCFProfile,omitempty"`
+	AnType             models.AccessType         `json:"anType" yaml:"anType" bson:"anType"`
+	RatType            models.RatType            `json:"ratType,omitempty" yaml:"ratType" bson:"ratType,omitempty"`
+
+	// ExtendedNasSmTimer is the AMF's indication that the extended NAS timer values for access
+	// via a satellite NG-RAN cell apply to this session (TS 24.501 subclause 4.23.4).
+	ExtendedNasSmTimer bool `json:"extendedNasSmTimer,omitempty" yaml:"extendedNasSmTimer" bson:"extendedNasSmTimer,omitempty"`
+
+	// T3591Value and T3591Source are resolved once per session, as subclause 4.23.4 requires the
+	// value to be calculated at the start of a procedure and not recalculated until it completes,
+	// restarts or aborts. Ordinarily that is at creation, in SetCreateData. A session restored
+	// from a record written before this field existed carries zero, and startT3591Locked resolves
+	// it there rather than arming a timer with an interval time.NewTicker refuses.
+	T3591Value time.Duration `json:"t3591Value,omitempty" yaml:"t3591Value" bson:"t3591Value,omitempty"`
+
+	// T3591 is the live retransmission timer for a modification awaiting the UE's answer. It is
+	// a goroutine handle, so it is neither serialised nor restored with the session.
+	// NwModificationPending is true from the moment the network commits to modifying this session
+	// until the procedure ends, however it ends. It is what makes a colliding UE request
+	// recognisable, per TS 24.501 subclause 6.3.2.5 item d.
+	//
+	// T3591 alone will not do. It is armed only once the Command has gone out, and the procedure
+	// starts a PFCP round trip earlier — a UE request arriving in that window is just as much a
+	// collision as one arriving later, and would otherwise be refused instead of disregarded.
+	//
+	// Read and written under SMLock.
+	// Not persisted, for the same reason T3591 and Realign are not: it describes a procedure that
+	// is in flight right now. Restoring it from the database would leave a session with a
+	// modification permanently pending — no timer, no procedure, and every UE modification request
+	// for that session disregarded from then on.
+	NwModificationPending bool `json:"-" yaml:"-" bson:"-"`
+
+	// NwModificationGen counts the network-requested modifications started on this session, so
+	// that a procedure finishing late can tell whether the session has moved on to a later one.
+	// Read and written under SMLock; not persisted, for the reason NwModificationPending is not.
+	NwModificationGen uint64 `json:"-" yaml:"-" bson:"-"`
+
+	// DeferredPolicyDecisions holds the policy decisions that arrived while a network-requested
+	// modification was pending, oldest first. Each is applied as a procedure of its own once the one
+	// before it ends. TS 24.501 subclause 6.3.2.5 gives the network no way to run two at once: the
+	// UE's answer to a Command carries no procedure transaction identity, so it cannot say which
+	// Command it answers. Read and written under SMLock. Not persisted: like NwModificationPending,
+	// it belongs to a procedure in flight, and a session restored without that procedure would
+	// never start the next one.
+	DeferredPolicyDecisions []*models.SmPolicyDecision `json:"-" yaml:"-" bson:"-"`
+
+	// NwModificationQuietFor is the T3591 interval of the pending modification once its Command has
+	// been retransmitted, and zero before; NwModificationQuietUntil is when the session may start the next
+	// network-requested modification after one that was. The UE answers every copy of a Command it
+	// receives, and a network-requested Command carries no procedure transaction identity, so a late
+	// answer to a retransmission is indistinguishable from an answer to the next Command; for one
+	// T3591 interval after such a procedure ends, decisions are held as if it were still pending.
+	// TS 24.501 subclause 6.3.2.3 NOTE 5 has the UE keep a PTI it assigned for at least the default
+	// T3591 for the same reason; this is the network-side counterpart for the unassigned one. Read
+	// and written under SMLock; not persisted, for the reason NwModificationPending is not.
+	NwModificationQuietFor   time.Duration `json:"-" yaml:"-" bson:"-"`
+	NwModificationQuietUntil time.Time     `json:"-" yaml:"-" bson:"-"`
+
+	// NwModificationUnsent is true from the moment a network-requested modification starts until its
+	// Command has been handed to the AMF. An answer arriving while it is set cannot be this
+	// procedure's -- the UE has nothing of it to answer -- so it is a late answer to an earlier
+	// Command, and is ignored. Read and written under SMLock; not persisted.
+	NwModificationUnsent bool `json:"-" yaml:"-" bson:"-"`
+
+	// RevertInFlight is open from the moment a modification whose user plane was programmed is
+	// abandoned until the revert that puts the user plane back has finished, and nil otherwise.
+	// Every transaction for the session waits for it before processing, and ApplyModification waits
+	// for it too: the revert shares the session's uncorrelated PFCP response channel, and a
+	// modification built before it would be undone by it. It is only ever set from inside the
+	// session's queue (T3591's expiry, the realignment's correction and a held policy decision are
+	// queued as session tasks),
+	// so a transaction past its wait cannot see it set behind it. Not
+	// persisted, as the fields above are not.
+	RevertInFlight chan struct{} `json:"-" yaml:"-" bson:"-"`
+
+	// RevertOwed is whether RevertInFlight is open, set and cleared with it under SMLock, and read
+	// without the lock by the PFCP modification response handlers. They cannot take SMLock: in
+	// adapter mode the response is handled inside the send, on a goroutine whose caller may hold it.
+	// The revert's answer is delivered while one is owed whatever the session's state, and the
+	// revert leaves the state alone: a NAS or NGAP handler that started it from inside a transaction
+	// has its state machine set a state after it returns, possibly while the exchange is out or
+	// after it has finished. Nothing else for the session is in flight while a revert is owed, so
+	// the answer arriving then is the revert's.
+	RevertOwed atomic.Bool `json:"-" yaml:"-" bson:"-"`
+
+	// RevertFailed is set, for good, when a revert could not put the user plane back: the session
+	// enforces parameters its UE was never told about, and no modification is started on it again.
+	// The failure also marks the session SmStatePfcpRelease, but that mark cannot be relied on: a
+	// revert started by a NAS or NGAP handler runs beside the transaction that started it, whose
+	// state machine sets the state it returns after the handler, and so can set Active over the mark.
+	// Read and written under SMLock; not persisted.
+	RevertFailed bool `json:"-" yaml:"-" bson:"-"`
+
+	// RanAnswerPending is true from the moment a modification is sent towards the radio until its
+	// response or failure is acted on, or until the modification is abandoned. It is what tells a
+	// stale answer from the one this session is waiting for; NwModificationPending cannot, because
+	// it tracks the UE's half and the UE can answer before the radio does.
+	RanAnswerPending bool `json:"-" yaml:"-" bson:"-"`
+
+	T3591 *Timer `json:"-" yaml:"-" bson:"-"`
+
+	// Realign is set when the radio access network established only part of a modification. It is
+	// acted on once the UE acknowledges that modification, not before.
+	Realign *PendingRealignment `json:"-" yaml:"-" bson:"-"`
+
+	// CommittedBeforeRanAnswer holds the update a UE completion committed while the radio's answer
+	// was still outstanding. The two answers can arrive in either order, and the realignment is
+	// normally built by the completion, by pruning the still-pending update to what the radio
+	// established. When the UE is first there is no longer a pending update to prune -- it has been
+	// committed whole, refused flows and all -- so the answer that follows has to build the
+	// correction itself, and this is what it builds it from. Cleared as soon as that answer is
+	// acted on, when the modification is abandoned, and when the next one replaces it.
+	CommittedBeforeRanAnswer *qos.PolicyUpdate       `json:"-" yaml:"-" bson:"-"`
+	T3591Source              NasTimerSource          `json:"t3591Source,omitempty" yaml:"t3591Source" bson:"t3591Source,omitempty"`
+	PresenceInLadn           models.PresenceState    `json:"presenceInLadn,omitempty" yaml:"presenceInLadn" bson:"presenceInLadn,omitempty"` // ignore
+	HoState                  models.HoState          `json:"hoState,omitempty" yaml:"hoState" bson:"hoState,omitempty"`
+	DnnConfiguration         models.DnnConfiguration `json:"dnnConfiguration,omitempty" yaml:"dnnConfiguration" bson:"dnnConfiguration,omitempty"` // ?
 
 	Snssai         *models.Snssai       `json:"snssai" yaml:"snssai" bson:"snssai"`
 	HplmnSnssai    *models.Snssai       `json:"hplmnSnssai,omitempty" yaml:"hplmnSnssai" bson:"hplmnSnssai,omitempty"`
-	ServingNetwork *models.PlmnId       `json:"servingNetwork,omitempty" yaml:"servingNetwork" bson:"servingNetwork,omitempty"`
+	ServingNetwork models.PlmnIdNid     `json:"servingNetwork,omitempty" yaml:"servingNetwork" bson:"servingNetwork,omitempty"`
 	UeLocation     *models.UserLocation `json:"ueLocation,omitempty" yaml:"ueLocation" bson:"ueLocation,omitempty"`
 	AddUeLocation  *models.UserLocation `json:"addUeLocation,omitempty" yaml:"addUeLocation" bson:"addUeLocation,omitempty"` // ignore
 
 	// PDUAddress             net.IP `json:"pduAddress,omitempty" yaml:"pduAddress" bson:"pduAddress,omitempty"`
 	PDUAddress *UeIpAddr `json:"pduAddress,omitempty" yaml:"pduAddress" bson:"pduAddress,omitempty"`
+
+	// PolicyReportedIpv4 is the UE IPv4 address the PCF currently believes this session has. It is
+	// not always PDUAddress: the policy association is created before the N4 session, so the PCF is
+	// told the address the SMF allocated, and a UPF that allocates its own replaces it afterwards.
+	// Keeping what was sent is what makes the report idempotent -- the establishment response can
+	// arrive once per UPF in the path, and a session whose address never moved must send nothing.
+	PolicyReportedIpv4 string `json:"policyReportedIpv4,omitempty" yaml:"policyReportedIpv4" bson:"policyReportedIpv4,omitempty"`
 
 	// Client
 	SMPolicyClient      *Npcf_SMPolicyControl.APIClient `json:"smPolicyClient,omitempty" yaml:"smPolicyClient" bson:"smPolicyClient,omitempty"`                // ?
@@ -156,9 +271,55 @@ type SMContext struct {
 	// unsupported structure - madatory!
 	SBIPFCPCommunicationChan chan PFCPSessionResponseStatus `json:"-" yaml:"sbiPFCPCommunicationChan" bson:"-"` // ignore
 
-	PendingUPF PendingUPF `json:"pendingUPF,omitempty" yaml:"pendingUPF" bson:"pendingUPF,omitempty"` // ignore
+	// PendingUPF is excluded from JSON/BSON: it only tracks PFCP requests in flight for the
+	// current process, so a DB/API snapshot of it would be stale the instant it is read, and
+	// MarshalJSON/ToBsonM encode this field outside of PendingUPFLock (see below), so including
+	// it would race the PFCP response handlers that mutate it concurrently.
+	PendingUPF PendingUPF `json:"-" yaml:"-" bson:"-"` // ignore
+	// PendingUPFLock guards PendingUPF against the same unlocked-handler/SMLock-holder conflict
+	// LocalPurged has: releaseTunnel rebuilds PendingUPF under SMLock (both on the normal release
+	// path and from HandlePduSessionContextReplacement), while the PFCP modification/deletion
+	// response handlers delete from it without SMLock. A plain map under that pattern is a
+	// concurrent read/write, which for Go maps is not just a race but a potential process-crashing
+	// fatal error - unlike a scalar field, it cannot be made safe with atomic.Bool-style typing, so a
+	// dedicated mutex (distinct from SMLock, and never held across a blocking channel op) guards it
+	// instead.
+	// Every read or write of PendingUPF, anywhere in the codebase, must go through the
+	// ResetPendingUPF/AddPendingUPF/MergePendingUPF/DeletePendingUPF/HasPendingUPF/PendingUPFIsEmpty
+	// methods below rather than the field directly - a lock only some accessors take does not
+	// prevent the concurrent map access the others still cause.
+	PendingUPFLock sync.Mutex `json:"-" yaml:"-" bson:"-"` // ignore
+	// EstablishmentFailed latches a rejection seen from any UPF while PendingUPF is drained, so the
+	// verdict queued once it empties reflects every response gathered, not only the last one.
+	EstablishmentFailed bool `json:"-" yaml:"-" bson:"-"` // ignore
+	// createInFlight is true from the moment the create FSM starts its establishment until the
+	// session leaves SmStatePfcpCreatePending (BeginCreate .. ChangeState). It, not SMContextState, is
+	// what tells restoration a create still owns the session: SMContextState is written by ChangeState
+	// without SMLock, so a restoration sweep reading it races that write, whereas this is guarded by
+	// PendingUPFLock on both sides. Unlike PendingUPF it stays true after the batch drains and after
+	// the FSM has taken the queued verdict off the channel, because until the state changes a response
+	// to a reissue would still be taken for the create's own.
+	createInFlight bool
+	// createLegLost latches, while createInFlight, that a UPF restarted after accepting its leg of the
+	// create and so no longer holds that leg's rules. FinishCreate turns a success verdict into a
+	// failure when it is set; the verdict already queued, or still to be queued, is left untouched.
+	// Cleared with createInFlight.
+	createLegLost bool
 	// NodeID(string form) to PFCP Session Context
 	PFCPContext map[string]*PFCPSessionContext `json:"-" yaml:"pfcpContext" bson:"-"`
+	// seidToPFCPCtx indexes PFCPContext by each entry's local SEID, giving the entry's stable key
+	// (the UPF address resolved when it was allocated) and NodeID without iterating PFCPContext.
+	// GetPFCPContextKeyByLocalSEID/GetNodeIDByLocalSEID read it, and they run from handlers that do
+	// NOT hold SMLock -- the establishment send-error handler on the transaction goroutine, and the
+	// modification/deletion response handlers -- while AllocateLocalSEIDForDataPath inserts
+	// PFCPContext entries under SMLock (e.g. a PSA/ULCL branch activation reached from a response
+	// handler). Iterating the live PFCPContext map concurrently with that insertion is not just a
+	// race but a process-crashing fatal error ("concurrent map iteration and map write"), so those
+	// lookups read this index under seidToPFCPCtxLock instead. Taking SMLock in them would deadlock
+	// the establishment response handler, which already holds it. Rebuilt wherever PFCPContext is
+	// (AllocateLocalSEIDForDataPath and the DB restore path), exactly as PendingUPF is.
+	seidToPFCPCtx     map[uint64]seidPFCPRef `json:"-" yaml:"-" bson:"-"`
+	seidToPFCPCtxLock sync.RWMutex           `json:"-" yaml:"-" bson:"-"`
 	// TxnBus per subscriber
 	TxnBus transaction.TxnBus `json:"-" yaml:"txnBus" bson:"-"` // ignore
 	// SMTxnBusLock sync.Mutex         `json:"smTxnBusLock,omitempty" yaml:"smTxnBusLock" bson:"smTxnBusLock,omitempty"` // ignore
@@ -173,10 +334,43 @@ type SMContext struct {
 	SelectedPDUSessionType              uint8          `json:"selectedPDUSessionType,omitempty" yaml:"selectedPDUSessionType" bson:"selectedPDUSessionType,omitempty"`
 	UnauthenticatedSupi                 bool           `json:"unauthenticatedSupi,omitempty" yaml:"unauthenticatedSupi" bson:"unauthenticatedSupi,omitempty"`                                                 // ignore
 	PDUSessionRelease_DUE_TO_DUP_PDU_ID bool           `json:"pduSessionRelease_DUE_TO_DUP_PDU_ID,omitempty" yaml:"pduSessionRelease_DUE_TO_DUP_PDU_ID" bson:"pduSessionRelease_DUE_TO_DUP_PDU_ID,omitempty"` // ignore
-	LocalPurged                         bool           `json:"localPurged,omitempty" yaml:"localPurged" bson:"localPurged,omitempty"`                                                                         // ignore
+	// atomic because the PFCP modification/deletion response handlers read it without SMLock:
+	// the producer side holds SMLock across its blocking wait on SBIPFCPCommunicationChan, so a
+	// handler that took SMLock to send on that channel would deadlock against itself.
+	// JSON and BSON exclude this runtime synchronization flag.
+	LocalPurged atomic.Bool `json:"-" yaml:"localPurged" bson:"-"`
 	// NAS
 	Pti                     uint8 `json:"pti,omitempty" yaml:"pti" bson:"pti,omitempty"` // ignore
 	EstAcceptCause5gSMValue uint8 `json:"estAcceptCause5gSMValue,omitempty" yaml:"estAcceptCause5gSMValue" bson:"estAcceptCause5gSMValue,omitempty"`
+
+	// activeIP, activeUpf and activeEnterprise are the ip/upf/enterprise labels the
+	// smf_pdu_session_profile series was published with on entering SmStateActive. Leaving
+	// Active must delete that exact series; re-deriving these labels at that later point can
+	// disagree with what was recorded on entry (e.g. the tunnel resolves differently, or
+	// PDUAddress.Ip has already been reset by ReleaseUeIpAddr) and leave the original series
+	// behind.
+	activeIP         string `json:"-" yaml:"-" bson:"-"`
+	activeUpf        string `json:"-" yaml:"-" bson:"-"`
+	activeEnterprise string `json:"-" yaml:"-" bson:"-"`
+
+	// lastUpfName and lastUpfIP are the UPF identity getSmCtxtUpf most recently resolved from
+	// the tunnel. releaseTunnel clears Tunnel before RemoveSMContext publishes the terminal
+	// disconnect event, so without this the final Kafka event would report an empty UPF.
+	lastUpfName string `json:"-" yaml:"-" bson:"-"`
+	lastUpfIP   string `json:"-" yaml:"-" bson:"-"`
+
+	// CreatedSmfCount and CreatedSeq record when the session was created: the smfCount of the SMF
+	// start that created it and its place in that start's sequence. They order the sessions stored
+	// for one subscriber and PDU session ID, so that after a restart the most recently created is
+	// served and the others are released. Zero in a document written before they existed.
+	CreatedSmfCount int32  `json:"createdSmfCount,omitempty" yaml:"createdSmfCount" bson:"createdSmfCount,omitempty"`
+	CreatedSeq      uint64 `json:"createdSeq,omitempty" yaml:"createdSeq" bson:"createdSeq,omitempty"`
+
+	// restoredFromStore is set on a context read back from the datastore rather than created by this
+	// process. Such a session was never counted in the session gauge, and the rule identifiers it
+	// carries were allocated by an earlier incarnation, so releasing it frees none of them here. It is
+	// not re-installed on a user plane that restarts.
+	restoredFromStore bool `json:"-" yaml:"-" bson:"-"`
 }
 
 func canonicalName(identifier string, pduSessID int32) (canonical string) {
@@ -199,12 +393,11 @@ func NewSMContext(identifier string, pduSessID int32) (smContext *SMContext) {
 	smContext = new(SMContext)
 	// Create Ref and identifier
 	smContext.Ref = uuid.New().URN()
-	smContextPool.Store(smContext.Ref, smContext)
-	canonicalRef.Store(canonicalName(identifier, pduSessID), smContext.Ref)
 
 	smContext.SMContextState = SmStateInit
 	smContext.Identifier = identifier
 	smContext.PDUSessionID = pduSessID
+	smContext.CreatedSmfCount, smContext.CreatedSeq = nextCreationStamp()
 	smContext.PFCPContext = make(map[string]*PFCPSessionContext)
 
 	// initialize SM Policy Data
@@ -217,13 +410,22 @@ func NewSMContext(identifier string, pduSessID int32) (smContext *SMContext) {
 		DNSIPv6Request: false,
 	}
 
+	// initialise log tags
+	smContext.initLogTags()
+
+	// Published only once it is fully built, and this is the last thing built. Anything that finds
+	// the context -- by ref, by canonical name, or by ranging the pool -- would otherwise be able
+	// to observe one whose maps, channels or loggers have not been assigned yet: a data race on
+	// every field above, and a nil dereference on the Sub*Log fields, which every handler uses
+	// before it does anything else. Publishing after the maps but before initLogTags would close
+	// the first of those and leave the second.
+	smContextPool.Store(smContext.Ref, smContext)
+	canonicalRef.Store(canonicalName(identifier, pduSessID), smContext.Ref)
+
 	// Sess Stats
 	smContextActive := incSMContextActive()
 	metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
 	metrics.IncrementNoOfSessions(string(svcmsgtypes.CreateSmContext), "success")
-
-	// initialise log tags
-	smContext.initLogTags()
 
 	return smContext
 }
@@ -238,61 +440,246 @@ func (smContext *SMContext) initLogTags() {
 	smContext.SubQosLog = logger.QosLog.With("uuid", smContext.Ref, "id", smContext.Identifier, "pduid", smContext.PDUSessionID)
 }
 
+// ResetPendingUPF replaces PendingUPF with entries (an empty map if entries is nil).
+func (smContext *SMContext) ResetPendingUPF(entries PendingUPF) {
+	if entries == nil {
+		entries = make(PendingUPF)
+	}
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	smContext.PendingUPF = entries
+	// A fresh batch starts clean. AggregateEstablishmentResponse clears EstablishmentFailed only when
+	// it drains the batch to empty and produces a verdict; a batch abandoned before that (e.g. another
+	// request fails synchronously and wakes the create waiter, then a retry replaces PendingUPF) would
+	// otherwise carry a stale rejection into the new batch and report an all-accepted retry as failed.
+	// Reset under the same lock as the map so the latch and the batch it tracks never disagree.
+	smContext.EstablishmentFailed = false
+}
+
+// AddPendingUPF marks nodeIP as awaiting a PFCP response, creating PendingUPF first if nil.
+func (smContext *SMContext) AddPendingUPF(nodeIP string) {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	if smContext.PendingUPF == nil {
+		smContext.PendingUPF = make(PendingUPF)
+	}
+	smContext.PendingUPF[nodeIP] = true
+}
+
+// MergePendingUPF adds every entry of entries into PendingUPF without clearing what is already
+// there (unlike ResetPendingUPF), creating PendingUPF first if nil.
+func (smContext *SMContext) MergePendingUPF(entries PendingUPF) {
+	if len(entries) == 0 {
+		return
+	}
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	if smContext.PendingUPF == nil {
+		smContext.PendingUPF = make(PendingUPF)
+	}
+	for nodeIP, v := range entries {
+		smContext.PendingUPF[nodeIP] = v
+	}
+}
+
+// DeletePendingUPF removes nodeIP and reports whether PendingUPF is now empty, as one atomic
+// operation: splitting the delete and the emptiness check across two lock acquisitions would let
+// a concurrent writer's entry land in between and be missed by the check.
+func (smContext *SMContext) DeletePendingUPF(nodeIP string) (empty bool) {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	delete(smContext.PendingUPF, nodeIP)
+	return smContext.PendingUPF.IsEmpty()
+}
+
+// HasPendingUPF reports whether nodeIP is already recorded in PendingUPF.
+func (smContext *SMContext) HasPendingUPF(nodeIP string) bool {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	_, exist := smContext.PendingUPF[nodeIP]
+	return exist
+}
+
+// PendingUPFIsEmpty reports whether PendingUPF currently has no entries.
+func (smContext *SMContext) PendingUPFIsEmpty() bool {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	return smContext.PendingUPF.IsEmpty()
+}
+
+// BeginCreate marks the start of the create FSM's establishment: from here until the session leaves
+// SmStatePfcpCreatePending (see FinishCreate) the create owns the session, and restoration leaves it
+// alone. Called before the rules are sent, so no
+// response can arrive for a create not yet marked.
+func (smContext *SMContext) BeginCreate() {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	smContext.createInFlight = true
+	smContext.createLegLost = false
+}
+
+// NoteRestartDuringCreate is restoration's one question to a session's create. It reports whether a
+// create is in flight, in which case the session is not restoration's to touch: reissuing over it
+// resets the pending batch and rejection latch, and drains a verdict the FSM has yet to read, so a
+// rejected create can come out a success. legLost says the restarted UPF had already accepted its
+// leg and has lost it; that is latched here and applied by FinishCreate, so the create completes as
+// a failure rather than a success without that node's rules -- whether the batch is still waiting on
+// other UPFs or has already drained and queued its verdict. It does nothing, and reports false, when
+// no create is in flight.
+func (smContext *SMContext) NoteRestartDuringCreate(legLost bool) (inFlight bool) {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	if !smContext.createInFlight {
+		return false
+	}
+	if legLost {
+		smContext.createLegLost = true
+	}
+	return true
+}
+
+// FinishCreate returns the verdict the create is to act on: the one it received, except that a
+// success becomes a failure when a UPF lost its leg to a restart while the create was in flight.
+// Called as soon as the FSM has taken the verdict off the session's channel.
+//
+// It does not end the create's ownership of the session. The FSM changes the state only after its
+// handler returns -- and, when the create failed, only once the failure handler has told the AMF and
+// begun the rollback -- and until then the state is still SmStatePfcpCreatePending, which is what
+// the establishment response handler gates its verdict on. A restoration sweep that found the
+// session free in that interval would reissue its rules, and an immediate response would queue a
+// second establishment verdict for whichever unrelated modification or release next reads the
+// channel. Ownership ends in ChangeState, when the session leaves that state.
+func (smContext *SMContext) FinishCreate(verdict PFCPSessionResponseStatus) PFCPSessionResponseStatus {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	if smContext.createLegLost && verdict == SessionEstablishSuccess {
+		return SessionEstablishFailed
+	}
+	return verdict
+}
+
+// endCreate ends the create's ownership of the session, so restoration may touch it again.
+func (smContext *SMContext) endCreate() {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+	smContext.createInFlight = false
+	smContext.createLegLost = false
+}
+
+// AggregateEstablishmentResponse folds one UPF's establishment verdict into the batch the create
+// procedure waits on, as a single atomic operation under PendingUPFLock. The establishment response
+// handlers hold SMLock, but the modification and deletion response handlers mutate PendingUPF
+// without it, so SMLock does not serialize all accesses -- only PendingUPFLock does. The map and the
+// EstablishmentFailed latch it drains alongside must therefore be touched only through this (and the
+// sibling PendingUPF helpers), never the field directly.
+//
+// upfIP is the UPF that just responded and accepted is its verdict. tracked reports whether that
+// UPF belonged to the pending batch; only those responses count toward the create verdict, so a
+// response from an unrelated PSA/ULCL branch addition (BPManager.PendingUPF, a separate map)
+// returns tracked=false and changes nothing. When the response was tracked and draining it empties
+// the batch, signal is true and verdict carries the aggregate: SessionEstablishFailed if any UPF in
+// the batch rejected, SessionEstablishSuccess otherwise. EstablishmentFailed latches a rejection
+// across responses and is cleared once the verdict is produced, so the next batch starts clean.
+//
+// The channel send that delivers the verdict is deliberately left to the caller: PendingUPFLock is
+// never held across a blocking channel operation, so the caller performs the (non-blocking) send
+// after this returns.
+func (smContext *SMContext) AggregateEstablishmentResponse(upfIP string, accepted bool) (tracked, signal bool, verdict PFCPSessionResponseStatus) {
+	smContext.PendingUPFLock.Lock()
+	defer smContext.PendingUPFLock.Unlock()
+
+	if _, pending := smContext.PendingUPF[upfIP]; !pending {
+		return false, false, verdict
+	}
+	delete(smContext.PendingUPF, upfIP)
+	if !accepted {
+		smContext.EstablishmentFailed = true
+	}
+	if !smContext.PendingUPF.IsEmpty() {
+		return true, false, verdict
+	}
+	verdict = SessionEstablishSuccess
+	if smContext.EstablishmentFailed {
+		verdict = SessionEstablishFailed
+	}
+	smContext.EstablishmentFailed = false
+	return true, true, verdict
+}
+
+// WaitForOwedRevert blocks while a revert is owed on the session, and returns holding nothing. The
+// caller must hold neither SMLock nor the transaction bus lock: the revert takes SMLock to build.
+func (smContext *SMContext) WaitForOwedRevert() {
+	for {
+		smContext.SMLock.Lock()
+		owed := smContext.RevertInFlight
+		smContext.SMLock.Unlock()
+		if owed == nil {
+			return
+		}
+		<-owed
+	}
+}
+
 func (smContext *SMContext) ChangeState(nextState SMContextState) {
+	if smContext.SMContextState == nextState {
+		// Not a real transition (e.g. a retry/no-op ChangeState call with the same target
+		// state): skip the metrics/Kafka publish below so callers that re-invoke ChangeState
+		// for logging purposes don't emit duplicate terminal events.
+		return
+	}
+	if smContext.SMContextState == SmStateRelease {
+		// RemoveSMContext already deleted this session from the pool. The FSM handler that
+		// triggered it still returns a "next" state of its own (e.g. SmStateInit) and
+		// HandleEvent applies it unconditionally, so without this guard a released session
+		// would keep mutating state and re-publishing Kafka events (potentially resurrecting
+		// it downstream) after it no longer exists. Release is terminal.
+		return
+	}
+
 	// Update Subscriber profile Metrics
 	if nextState == SmStateActive || smContext.SMContextState == SmStateActive {
-		var upf string
-		if smContext.Tunnel != nil {
-			// Set UPF FQDN name if provided else IP-address
-			if smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.NodeIdType == NodeIdTypeFqdn {
-				upf = string(smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.NodeID.NodeIdValue)
-				upf = strings.Split(upf, ".")[0]
-				smContext.SubCtxLog.Infof("Resolved UPF Node FQDN: %s", upf)
-			} else {
-				upf = smContext.Tunnel.DataPathPool[1].FirstDPNode.UPF.GetUPFIP()
-				smContext.SubCtxLog.Infof("Resolved UPF Node IP: %s", upf)
-			}
-		} else {
-			smContext.SubCtxLog.Warn("No UPF tunnel available while changing state")
-		}
-
-		// enterprise name
-		ent := "na"
-		if smfContext.EnterpriseList != nil {
-			entMap := *smfContext.EnterpriseList
-			smContext.SubCtxLog.Debugf("Enterprises configured: [%v], subscriber slice sst [%v], sd [%v]",
-				entMap, smContext.Snssai.Sst, smContext.Snssai.Sd)
-			entKey := strconv.Itoa(int(smContext.Snssai.Sst)) + smContext.Snssai.Sd
-			if val, ok := entMap[entKey]; ok {
-				ent = val
-				smContext.SubCtxLog.Infof("Mapped enterprise for key [%s]: %s", entKey, ent)
-			} else {
-				smContext.SubCtxLog.Warnf("No enterprise mapping found for key [%s], defaulting to 'na'", entKey)
-			}
-		} else {
-			smContext.SubCtxLog.Debug("Enterprise info not available")
-		}
-
-		// metrics update
 		if nextState == SmStateActive {
-			smContext.SubCtxLog.Infof("Updating metrics for session [%s], IP [%s], next state [%s], UPF [%s], Enterprise [%s], value=1",
-				smContext.Identifier, smContext.PDUAddress.Ip.String(), nextState.String(), upf, ent)
-			metrics.SetSessProfileStats(smContext.Identifier, smContext.PDUAddress.Ip.String(), nextState.String(),
+			upf, _ := smContext.getSmCtxtUpf()
+
+			// enterprise name
+			ent := "na"
+			if smfContext.EnterpriseList != nil {
+				entMap := *smfContext.EnterpriseList
+				smContext.SubCtxLog.Debugf("context state change, Enterprises configured = [%v], subscriber slice sst [%v], sd [%v]",
+					entMap, smContext.Snssai.Sst, smContext.Snssai.Sd)
+				ent = entMap[strconv.Itoa(int(smContext.Snssai.GetSst()))+smContext.Snssai.GetSd()]
+			} else {
+				smContext.SubCtxLog.Debug("context state change, enterprise info not available")
+			}
+
+			smContext.activeIP = smContext.PDUAddress.Ip.String()
+			smContext.activeUpf = upf
+			smContext.activeEnterprise = ent
+			metrics.SetSessProfileStats(smContext.Identifier, smContext.activeIP, nextState.String(),
 				upf, ent, 1)
 		} else {
-			smContext.SubCtxLog.Infof("Updating metrics for session [%s], IP [%s], current state [%s], UPF [%s], Enterprise [%s], value=0",
-				smContext.Identifier, smContext.PDUAddress.Ip.String(), smContext.SMContextState.String(), upf, ent)
-			metrics.SetSessProfileStats(smContext.Identifier, smContext.PDUAddress.Ip.String(), smContext.SMContextState.String(),
-				upf, ent, 0)
+			// Delete the exact series recorded on entry rather than setting a fresh one to 0:
+			// re-deriving the ip/upf/enterprise labels now can disagree with what was recorded
+			// then (e.g. ReleaseUeIpAddr has already reset PDUAddress.Ip to 0.0.0.0 by this point)
+			// and leave the original "active" series behind forever, showing the session twice.
+			metrics.DeleteSessProfileStats(smContext.Identifier, smContext.activeIP, smContext.SMContextState.String(),
+				smContext.activeUpf, smContext.activeEnterprise)
 		}
 	}
 
-	// Log the transition before updating the state.
-	smContext.SubCtxLog.Infof("Context state change: current state [%v] → next state [%v]",
+	smContext.SubCtxLog.Infof("context state change, current state[%v] next state[%v]",
 		smContext.SMContextState.String(), nextState.String())
 
 	smContext.SMContextState = nextState
-	// Export the updated state directly from the SMF Prometheus endpoint.
+	if nextState != SmStatePfcpCreatePending {
+		// After the state is written, not before: with the guard down while the state still read
+		// create-pending, a restoration sweep would find the session free in a state that makes a
+		// reissue's response look like the create's own.
+		smContext.endCreate()
+	}
+
+	// Published after the state is updated so the Kafka event reports the state being entered,
+	// not the one being left.
 	smContext.PublishSmCtxtInfo()
 }
 
@@ -300,103 +687,260 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 func GetSMContext(ref string) (smContext *SMContext) {
 	if value, ok := smContextPool.Load(ref); ok {
 		smContext = value.(*SMContext)
-	} else {
-		if factory.SmfConfig.Configuration.EnableDbStore {
-			smContext := GetSMContextByRefInDB(ref)
-			if smContext != nil {
-				smContextPool.Store(ref, smContext)
-			}
+	} else if factory.SmfConfig.Configuration.EnableDbStore && !IsSmContextDeleteFailed(ref) {
+		// IsSmContextDeleteFailed excludes refs whose by-ref document RemoveSMContextLocked
+		// could not delete: without that check, a pool miss right after a failed delete would
+		// read the still-present, released document back from Mongo and resurrect it here.
+		if dbContext := GetSMContextByRefInDB(ref); dbContext != nil {
+			// A stored session superseded by a later one for the same PDU session is released here
+			// rather than served as live.
+			smContext = admitRestored(dbContext)
 		}
 	}
 
 	return
 }
 
-func GetSMContextsByDnnAndImsi(dnn string, imsi string) []*SMContext {
-	var result []*SMContext
-	seen := make(map[int32]bool)
-	all := GetAllSMContexts()
+// SessionsAnchoredOn returns the SM contexts that hold a PFCP session on the given node.
+//
+// There is no index from a user-plane node to the sessions anchored on it, so this ranges the
+// pool. The PFCP context of each session is keyed by the node's address, which is the same key
+// the session establishment path uses, so membership is a lookup rather than a walk of the data
+// path.
+//
+// The result is a snapshot. Sessions established after it are already correct on a node that has
+// just restarted and must not be re-installed, and sessions released after it must not be
+// resurrected — so callers work from the list as taken and re-check liveness before acting on any
+// entry.
+//
+// recovery is the node's recovery timestamp after the restart being repaired, and it covers the
+// sessions the snapshot alone does not: those the restarted node acknowledged *before* the
+// snapshot was taken. A UE that re-attaches while the restart is still being detected has its new
+// session established on the restarted node, and without this it would be re-established over
+// itself. Zero excludes nothing on this ground.
+// The second return names the sessions that could not be examined, rather than counting them.
+//
+// A session whose lock could not be taken cannot have its PFCPContext read, so there is no way to
+// tell whether it is anchored on this node or on another one -- and counting it against this node
+// makes a UPF with nothing on it report sessions it does not have. The references are returned so
+// the caller can decide which of them it has previously seen on this node; Ref is assigned before
+// the context is published to the pool and never changes, so reading it without the lock is safe.
+// The third return counts sessions anchored here whose first establishment is still outstanding.
+// They are excluded from restoration deliberately -- reissuing over an establishment in flight
+// overwrites it -- but a caller that sees no anchored sessions must not conclude the node is empty
+// when this is non-zero.
+//
+// Sessions read back from the datastore after this process started are returned with the others,
+// whatever else would exclude them, unless a later session superseded them, and the caller tells
+// them apart by RestoredFromStore: they are not re-installed but released, since their UE addresses
+// were allocated by an earlier start of the SMF, which this one cannot vouch for.
+func SessionsAnchoredOn(nodeID NodeID, recovery time.Time) (anchoredSessions []*SMContext, couldNotExamine []string, stillEstablishing int) {
+	nodeIP := nodeID.ResolveNodeIdToIp().String()
 
-	for _, sm := range all {
-		if sm == nil {
-			logger.PduSessLog.Warnf("Encountered nil SMContext, skipping")
-			continue
+	anchored := make([]*SMContext, 0)
+	unexaminable := make([]string, 0)
+	restored := 0
+	scanned, superseded, establishing, recreated := 0, 0, 0, 0
+	otherKeys := make(map[string]int)
+	smContextPool.Range(func(_, value any) bool {
+		smContext, ok := value.(*SMContext)
+		if !ok || smContext == nil {
+			return true
 		}
+		scanned++
 
-		logger.PduSessLog.Debugf("Checking SMContext: Supi=%s Dnn=%s PduSessionId=%d",
-			sm.Supi, sm.Dnn, sm.PDUSessionID)
-
-		// Filter by DNN
-		if sm.Dnn != dnn {
-			logger.PduSessLog.Debugf("DNN mismatch. Expected=%s Found=%s", dnn, sm.Dnn)
-			continue
+		// TryLock, never Lock. This ranges every session in the pool, so blocking on one session's
+		// lock makes a global sweep wait on a single session's procedure. The codebase holds SMLock
+		// across network calls -- the N1N2 transfer to the AMF, among others -- so that wait is
+		// unbounded, and a sweep stuck behind it never returns. Observed on a cluster: one session
+		// held the lock and every subsequent restoration for that UPF stopped before its first log
+		// line.
+		//
+		// Skipping a session whose lock is held is the right answer rather than a concession. A
+		// session mid-procedure is being established, modified or torn down, and none of those is a
+		// session the restarted node was holding.
+		if !smContext.SMLock.TryLock() {
+			unexaminable = append(unexaminable, smContext.Ref)
+			return true
 		}
-
-		// Optional filter by IMSI/SUPI
-		if imsi != "" && sm.Supi != imsi {
-			logger.PduSessLog.Debugf("IMSI mismatch. Expected=%s Found=%s", imsi, sm.Supi)
-			continue
+		pfcpContext, onThisNode := smContext.PFCPContext[nodeIP]
+		// A session the node has never acknowledged is not a session it was holding. The entry is
+		// created when the rules are allocated and RemoteSEID is filled in only when the
+		// establishment response arrives, so a zero that restoration did not write means an
+		// establishment is still outstanding: a session being set up alongside the restart rather
+		// than one lost to it.
+		//
+		// Restoring one overwrites the establishment in flight. Seen on a cluster, three
+		// milliseconds either side of the race: the UE address was pinned to the SMF's placeholder
+		// before the UPF had chosen one, and the subscriber came up on an address outside the pool
+		// with no downlink -- a worse outcome than the stall this change exists to fix.
+		neverAcknowledged := onThisNode && pfcpContext.RemoteSEID == 0 && !pfcpContext.ClearedByRestoration
+		// A session the restarted incarnation itself acknowledged is not one it lost: the UE
+		// re-attached while the restart was being detected, and its new session is already on the
+		// node. Restoring it re-establishes a live session, the node answers with a second SEID,
+		// and the first is left behind on it. See AcknowledgedAtRecovery for why the timestamp,
+		// not the time, is what identifies the incarnation.
+		acknowledgedByRestarted := onThisNode && !neverAcknowledged && !recovery.IsZero() &&
+			pfcpContext.AcknowledgedAtRecovery.Unix() == recovery.Unix()
+		// A session whose create is still in flight is being set up, not recovered from this restart,
+		// even when the restarted node has already acknowledged its own leg: a create whose data path
+		// spans several UPFs only completes once every one of them has answered, and the others may
+		// still be outstanding (or one may have rejected). Reissuing over it is worse than the
+		// neverAcknowledged case above -- SendPFCPRules resets PendingUPF while the context is
+		// SmStatePfcpCreatePending, and reissue drains a verdict the create has not yet read -- so the
+		// create's rejection latch could be cleared or its verdict lost, turning a create that one UPF
+		// rejected into a false success. So the create is left to finish and this sweep skips the
+		// session. That includes a create whose batch has already drained: its verdict is queued and
+		// only the FSM may consume it.
+		//
+		// The one case that cannot simply be skipped: the restarted node had already accepted its leg
+		// (acknowledged under an earlier incarnation) and then lost it in the restart while the create
+		// has yet to finish. No later sweep would revisit it -- re-association has already recorded the
+		// new recovery timestamp, so unchanged heartbeats do not trigger one -- and the create would
+		// complete as a success with no forwarding rules on this node. Reissuing is still wrong, so the
+		// loss is latched on the create (NoteRestartDuringCreate) and FinishCreate turns its verdict
+		// into a failure; the failure path then runs.
+		//
+		// Whether a create is in flight is read from the create's own lifecycle, guarded by
+		// PendingUPFLock, and not from SMContextState: ChangeState writes that without SMLock (see
+		// fsm/handler.go), so reading it here, SMLock held or not, would be a data race.
+		lostAcceptedLeg := onThisNode && !neverAcknowledged && !acknowledgedByRestarted && !recovery.IsZero()
+		createInFlight := onThisNode && smContext.NoteRestartDuringCreate(lostAcceptedLeg)
+		if createInFlight && lostAcceptedLeg {
+			smContext.SubPfcpLog.Warnf("UPF[%s] restarted after accepting this session's create, which has not finished; "+
+				"failing the create instead of completing it without that node's rules", nodeIP)
 		}
-
-		// avoid duplicate PDU session
-		if seen[sm.PDUSessionID] {
-			continue
+		identifier, pduSessionID, ref := smContext.Identifier, smContext.PDUSessionID, smContext.Ref
+		wasRestored := smContext.restoredFromStore
+		if !onThisNode {
+			for key := range smContext.PFCPContext {
+				otherKeys[key]++
+			}
 		}
+		smContext.SMLock.Unlock()
 
-		logger.PduSessLog.Infof("SMContext matched: Supi=%s Dnn=%s PduSessionId=%d",
-			sm.Supi, sm.Dnn, sm.PDUSessionID)
-
-		seen[sm.PDUSessionID] = true
-		logger.PduSessLog.Debugf("Total matched SMContexts: %d", len(result))
-		result = append(result, sm)
-	}
-
-	return result
-}
-
-func GetAllSMContexts() []*SMContext {
-	var result []*SMContext
-
-	// 1) From memory
-	smContextPool.Range(func(key, value any) bool {
-		sm := value.(*SMContext)
-		if sm != nil {
-			result = append(result, sm)
+		if !onThisNode {
+			return true
 		}
+		if wasRestored {
+			// Unless a later session for the same subscriber and PDU session superseded it. Releasing
+			// it tells the AMF to release the subscriber's PDU session, which is now that later one.
+			if smContext.SupersededByAnother() {
+				superseded++
+				return true
+			}
+			restored++
+			anchored = append(anchored, smContext)
+			return true
+		}
+		if neverAcknowledged || createInFlight {
+			establishing++
+			return true
+		}
+		if acknowledgedByRestarted {
+			recreated++
+			return true
+		}
+		if !isCurrent(identifier, pduSessionID, ref) {
+			superseded++
+			return true
+		}
+		anchored = append(anchored, smContext)
 		return true
 	})
 
-	// 2) From DB (optional)
-	if factory.SmfConfig.Configuration.EnableDbStore {
-		dbList := GetAllSMContextsFromDB()
-		for _, sm := range dbList {
-			if sm != nil {
-				result = append(result, sm)
-			}
-		}
+	// Logged unconditionally. A sweep that reports only when it skipped something is silent in the
+	// case that matters most -- finding nothing at all -- and that silence cost a diagnosis round:
+	// "no sessions anchored" with no way to tell an empty pool from a mis-keyed lookup.
+	logger.CtxLog.Infof("sessions anchored on %s: %d of %d scanned (%d could not be examined and may be "+
+		"on any node, %d superseded by a later session for the same subscriber, %d still being established, "+
+		"%d already established on the restarted node; %d of those found were restored from the datastore and are to be released)",
+		nodeIP, len(anchored), scanned, len(unexaminable), superseded, establishing, recreated, restored)
+	if len(anchored) == 0 && len(otherKeys) > 0 {
+		// Separates an empty pool from a lookup that did not match: if sessions are anchored under
+		// some other key, the node identity resolved differently here than when they were created.
+		logger.CtxLog.Warnf("no session matched %s, but the pool holds sessions anchored under %v",
+			nodeIP, otherKeys)
 	}
+	return anchored, unexaminable, establishing
+}
 
-	return result
+// isCurrent reports whether this context is still the one the subscriber's PDU session resolves to.
+//
+// A context is superseded rather than released when a UE establishes the same PDU session again
+// without the old one being torn down -- a simulator restarted, a UE that re-attached after losing
+// the network. The canonical reference for that subscriber and session identifier is repointed at
+// the new context, and the old one stays in the pool describing a session nothing will ever use.
+//
+// Restoring one is worse than skipping it. It programs the recovered user plane with a rule for a UE
+// address that is gone, and it spends restoration effort the live session needed. Observed on a
+// cluster: the rule installed after a restart named a UE address two sessions out of date, while the
+// live session was never restored.
+func isCurrent(identifier string, pduSessionID int32, ref string) bool {
+	current, err := ResolveRef(identifier, pduSessionID)
+	if err != nil {
+		return false
+	}
+	return current == ref
 }
 
 // *** add unit test ***//
 func RemoveSMContext(ref string) {
+	var smContext *SMContext
 	value, ok := smContextPool.Load(ref)
 	if !ok {
-		logger.CtxLog.Warnf("RemoveSMContext: ref %s not found in pool", ref)
+		logger.CtxLog.Warnf("RemoveSMContext: no SMContext found for ref %s", ref)
 		return
 	}
-	smContext := value.(*SMContext)
 
+	smContext, ok = value.(*SMContext)
+	if !ok || smContext == nil {
+		logger.CtxLog.Warnf("removeSMContext: invalid SMContext type or nil for ref %s", ref)
+		return
+	}
+
+	smContext.SMLock.Lock()
+	defer smContext.SMLock.Unlock()
+	RemoveSMContextLocked(smContext)
+}
+
+// RemoveSMContextLocked does the release transition, DB deletes, and pool/canonicalRef cleanup for
+// smContext. The caller must already hold smContext.SMLock: RemoveSMContext acquires it before
+// calling this; producer's restoration release path (markReleasedAndBuild) already holds it - to
+// keep the release atomic with the N1N2 release-command build that follows - and calls this
+// directly instead of RemoveSMContext to avoid relocking the same, non-reentrant mutex.
+//
+// Holding SMLock here also serializes this against AsyncStoreSmContextInDB, which takes the same
+// lock and checks for SmStateRelease before enqueueing: a write can never be enqueued after the DB
+// deletes below and resurrect the document.
+func RemoveSMContextLocked(smContext *SMContext) {
 	smContext.SubCtxLog.Infof("RemoveSMContext, SM context released ")
 	smContext.ChangeState(SmStateRelease)
 
+	// A network-requested modification of a removed session ends here. Left running, T3591 went on
+	// retransmitting its Command for the removed context -- after a replacement establishment, to
+	// the UE's new session with the same PDU session ID -- and later abandoned it; cancelling it and
+	// dropping the handle makes both callbacks find their timer superseded. Decisions held for the
+	// session go with it.
+	smContext.StopT3591()
+	smContext.DeferredPolicyDecisions = nil
+
 	for _, pfcpSessionContext := range smContext.PFCPContext {
-		seidSMContextMap.Delete(pfcpSessionContext.LocalSEID)
+		// Only this session's own entries: the index is keyed by the SEID alone, so an entry may be
+		// another session's.
+		seidSMContextMap.CompareAndDelete(pfcpSessionContext.LocalSEID, smContext)
 		if factory.SmfConfig.Configuration.EnableDbStore {
-			// seid -> ref mapping only; the ref delete happens once, below
-			DeleteSeidMappingInDB(pfcpSessionContext.LocalSEID)
+			DeleteSmContextInDBBySEID(pfcpSessionContext.LocalSEID, smContext.Ref)
 		}
+	}
+
+	if factory.SmfConfig.Configuration.EnableDbStore {
+		// The SEID loop above only reaches the main by-ref document via a SEID mapping, so a
+		// context released before any PFCP session was ever established (e.g. a create
+		// rollback) still needs this unconditional delete to remove its by-ref document -
+		// otherwise a stale, non-terminal document could be read back and resurrected into the
+		// pool by a later GetSMContext.
+		DeleteSmContextInDBByRef(smContext.Ref)
 	}
 
 	// Release UE IP-Address
@@ -405,15 +949,21 @@ func RemoveSMContext(ref string) {
 		smContext.SubCtxLog.Errorf("release UE IP-Address failed, %v", err)
 	}
 
-	smContextPool.Delete(ref)
+	smContextPool.Delete(smContext.Ref)
 
-	canonicalRef.Delete(canonicalName(smContext.Supi, smContext.PDUSessionID))
-	// Sess Stats
-	smContextActive := decSMContextActive()
-	metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
-	metrics.IncrementSessReleaseStats(string(svcmsgtypes.NsmfPDUSessionRelease), "Out", "")
-	if factory.SmfConfig.Configuration.EnableDbStore {
-		DeleteSmContextInDBByRef(smContext.Ref)
+	// NewSMContext registers the canonical entry under Identifier, not Supi -- and Supi is still
+	// empty here for a context that never ran SetCreateData. Deleting by Supi in that case would
+	// leave the canonical entry behind, resolvable to a ref that no longer exists in the pool.
+	// Use CompareAndDelete so a replacement context (created after this one was superseded via
+	// restoration) is not accidentally unlinked from the canonical map.
+	canonicalRef.CompareAndDelete(canonicalName(smContext.Identifier, smContext.PDUSessionID), smContext.Ref)
+	// Sess Stats. A context read back from the datastore was never counted -- only NewSMContext
+	// counts -- and decrementing for it would undercount the live sessions by one, or wrap the
+	// unsigned count when none is counted.
+	if !smContext.restoredFromStore {
+		smContextActive := decSMContextActive()
+		metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
+		metrics.IncrementSessReleaseStats(string(svcmsgtypes.NsmfPDUSessionRelease), "Out", "")
 	}
 }
 
@@ -429,16 +979,38 @@ func GetSMContextBySEID(SEID uint64) (smContext *SMContext) {
 	return
 }
 
+// HasStaticUeIpAddr reports whether the address this session holds came from staticIpInfo.
+//
+// Static is what was allocated; UpfProvided is what replaced it, and the 0.0.0.0 ReleaseUeIpAddr
+// writes back is not an address at all. Either answers no, because a rule may name only an
+// address the UE actually holds.
+func (smContext *SMContext) HasStaticUeIpAddr() bool {
+	if smContext.PDUAddress == nil || smContext.PDUAddress.Ip == nil {
+		return false
+	}
+	if smContext.PDUAddress.UpfProvided || smContext.PDUAddress.Ip.IsUnspecified() {
+		return false
+	}
+
+	return smContext.PDUAddress.Static
+}
+
 func (smContext *SMContext) ReleaseUeIpAddr() error {
 	if smContext.PDUAddress == nil {
-		smContext.SubPduSessLog.Errorf("[ReleaseUeIpAddr] PDUAddress is nil, nothing to release")
+		logger.CtxLog.Warnf("ReleaseUeIpAddr: PduSessionUeAddress is nil, skipping release")
 		return nil
 	}
-	if ip := smContext.PDUAddress.Ip; ip != nil && !smContext.PDUAddress.UpfProvided {
-		smContext.SubPduSessLog.Infof("Release IP[%s]", smContext.PDUAddress.Ip.String())
-		smContext.DNNInfo.UeIPAllocator.Release(smContext.Supi, ip)
-		smContext.PDUAddress.Ip = net.IPv4(0, 0, 0, 0)
+	// net.IPv4zero is the sentinel this function itself writes back below once an address has
+	// been released: callers on independent cleanup paths (NAS release, PFCP session report,
+	// ReleaseSmContext) can each reach this function for the same context, and without this guard
+	// a second call would release the sentinel into the allocator instead of being a no-op.
+	ip := smContext.PDUAddress.Ip
+	if ip == nil || ip.Equal(net.IPv4zero) || smContext.PDUAddress.UpfProvided {
+		return nil
 	}
+	smContext.SubPduSessLog.Infof("Release IP[%s]", ip.String())
+	smContext.DNNInfo.UeIPAllocator.Release(smContext.Supi, ip)
+	smContext.PDUAddress.Ip = net.IPv4(0, 0, 0, 0)
 	return nil
 }
 
@@ -456,24 +1028,67 @@ func (smContext *SMContext) ReleasePduSessionID() error {
 
 // *** add unit test ***//
 func (smContext *SMContext) SetCreateData(createData *models.SmContextCreateData) {
-	smContext.Gpsi = createData.Gpsi
-	smContext.Supi = createData.Supi
-	smContext.Dnn = createData.Dnn
+	smContext.Gpsi = createData.GetGpsi()
+	smContext.Supi = createData.GetSupi()
+	smContext.Dnn = createData.GetDnn()
 	smContext.Snssai = createData.SNssai
 	smContext.HplmnSnssai = createData.HplmnSnssai
-	smContext.ServingNetwork = createData.ServingNetwork
-	smContext.AnType = createData.AnType
-	smContext.RatType = createData.RatType
-	smContext.PresenceInLadn = createData.PresenceInLadn
+	smContext.ServingNetwork = createData.GetServingNetwork()
+	smContext.AnType = createData.GetAnType()
+	smContext.RatType = createData.GetRatType()
+	smContext.ExtendedNasSmTimer = createData.GetExtendedNasSmTimerInd()
+	smContext.T3591Value, smContext.T3591Source = ResolveT3591(
+		factory.SmfConfig.Configuration.T3591, smContext.ExtendedNasSmTimer)
+	smContext.SubCtxLog.Infof("T3591 for this session is %s, decided by %s",
+		smContext.T3591Value, smContext.T3591Source)
+	metrics.IncrementNasTimerStats("T3591", string(smContext.T3591Source), smContext.T3591Value.String())
+	smContext.PresenceInLadn = createData.GetPresenceInLadn()
 	smContext.UeLocation = createData.UeLocation
-	smContext.UeTimeZone = createData.UeTimeZone
+	smContext.UeTimeZone = createData.GetUeTimeZone()
 	smContext.AddUeLocation = createData.AddUeLocation
-	smContext.OldPduSessionId = createData.OldPduSessionId
-	smContext.ServingNfId = createData.ServingNfId
+	smContext.OldPduSessionId = createData.GetOldPduSessionId()
+	smContext.ServingNfId = createData.GetServingNfId()
+}
+
+// RebuildCommunicationClient reconstructs the Namf_Communication API client
+// from the stored AMFProfile. This is needed after recovering an SMContext from
+// MongoDB, since CommunicationClient is not serializable.
+func (smContext *SMContext) RebuildCommunicationClient() {
+	// Clear any existing client first so stale data does not linger if the
+	// (re-discovered) AMF profile has no namf-comm service.
+	smContext.CommunicationClient = nil
+	service, ok := util.FindServiceByName(util.NFProfileDiscoveryServices(&smContext.AMFProfile), models.SERVICENAME_NAMF_COMM)
+	if !ok {
+		return
+	}
+	communicationConf := Namf_Communication.NewConfiguration()
+	serverConfig := &communicationConf.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = service.GetApiPrefix()
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	smContext.CommunicationClient = Namf_Communication.NewAPIClient(communicationConf)
+}
+
+// RebuildSMPolicyClient reconstructs the Npcf_SMPolicyControl API client
+// from the stored SelectedPCFProfile after recovering an SMContext from MongoDB.
+func (smContext *SMContext) RebuildSMPolicyClient() {
+	smContext.SMPolicyClient = nil
+	service, ok := util.FindServiceByName(util.NFProfileDiscoveryServices(&smContext.SelectedPCFProfile), models.SERVICENAME_NPCF_SMPOLICYCONTROL)
+	if !ok {
+		return
+	}
+	cfg := Npcf_SMPolicyControl.NewConfiguration()
+	serverConfig := &cfg.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = service.GetApiPrefix()
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	smContext.SMPolicyClient = Npcf_SMPolicyControl.NewAPIClient(cfg)
 }
 
 func (smContext *SMContext) BuildCreatedData() (createdData *models.SmContextCreatedData) {
-	createdData = new(models.SmContextCreatedData)
+	createdData = models.NewSmContextCreatedData()
 	createdData.SNssai = smContext.Snssai
 	return
 }
@@ -493,22 +1108,28 @@ func (smContext *SMContext) PDUAddressToNAS() (addr [12]byte, addrLen uint8) {
 // PCFSelection will select PCF for this SM Context
 func (smContext *SMContext) PCFSelection() error {
 	// Send NFDiscovery for find PCF
-	localVarOptionals := Nnrf_NFDiscovery.SearchNFInstancesParamOpts{}
+	localVarOptionals := Nnrf_NFDiscovery.ApiSearchNFInstancesRequest{}
 
-	var rep models.SearchResult
+	var rep *models.SearchResult
 	var res *http.Response
 	var err error
 
 	if SMF_Self().EnableNrfCaching {
-		rep, err = nrfCache.SearchNFInstances(SMF_Self().NrfUri, models.NfType_PCF, models.NfType_SMF, &localVarOptionals)
+		rep, err = nrfCache.SearchNFInstances(context.Background(), SMF_Self().NrfUri, models.NFTYPE_PCF, models.NFTYPE_SMF, localVarOptionals)
 		if err != nil {
 			return err
 		}
 	} else {
+		localVarOptionals := SMF_Self().
+			NFDiscoveryClient.
+			NFInstancesStoreAPI.
+			SearchNFInstances(context.TODO())
+		localVarOptionals = localVarOptionals.TargetNfType(models.NFTYPE_PCF)
+		localVarOptionals = localVarOptionals.RequesterNfType(models.NFTYPE_SMF)
 		rep, res, err = SMF_Self().
 			NFDiscoveryClient.
-			NFInstancesStoreApi.
-			SearchNFInstances(context.TODO(), models.NfType_PCF, models.NfType_SMF, &localVarOptionals)
+			NFInstancesStoreAPI.
+			SearchNFInstancesExecute(localVarOptionals)
 		if err != nil {
 			metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", "Failure", err.Error())
 			return err
@@ -533,25 +1154,81 @@ func (smContext *SMContext) PCFSelection() error {
 	smContext.SelectedPCFProfile = rep.NfInstances[0]
 
 	// Create SMPolicyControl Client for this SM Context
-	for _, service := range *smContext.SelectedPCFProfile.NfServices {
-		if service.ServiceName == models.ServiceName_NPCF_SMPOLICYCONTROL {
-			SmPolicyControlConf := Npcf_SMPolicyControl.NewConfiguration()
-			SmPolicyControlConf.SetBasePath(service.ApiPrefix)
-			smContext.SMPolicyClient = Npcf_SMPolicyControl.NewAPIClient(SmPolicyControlConf)
+	if service, ok := util.FindServiceByName(util.NFProfileDiscoveryServices(&smContext.SelectedPCFProfile), models.SERVICENAME_NPCF_SMPOLICYCONTROL); ok {
+		cfg := Npcf_SMPolicyControl.NewConfiguration()
+		serverConfig := &cfg.Servers[0]
+		if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+			apiRootVar.DefaultValue = service.GetApiPrefix()
+			serverConfig.Variables["apiRoot"] = apiRootVar
 		}
+		smContext.SMPolicyClient = Npcf_SMPolicyControl.NewAPIClient(cfg)
 	}
 
 	return nil
 }
 
+// seidPFCPRef is a PFCPContext entry's stable identity: its map key (the UPF address resolved when
+// the entry was allocated) and NodeID. Held in SMContext.seidToPFCPCtx so a local SEID can be
+// resolved to either without iterating PFCPContext. See that field's comment.
+type seidPFCPRef struct {
+	key    string
+	nodeID NodeID
+}
+
+// recordPFCPCtxRef indexes the PFCPContext entry at key (local SEID localSEID, UPF nodeID) so the
+// SEID-keyed lookups below find it without iterating PFCPContext. Called wherever a PFCPContext entry
+// is created (AllocateLocalSEIDForDataPath and the DB restore path), under seidToPFCPCtxLock so it is
+// safe against the unlocked response/send-error handlers that read the index.
+func (smContext *SMContext) recordPFCPCtxRef(localSEID uint64, key string, nodeID NodeID) {
+	smContext.seidToPFCPCtxLock.Lock()
+	defer smContext.seidToPFCPCtxLock.Unlock()
+	if smContext.seidToPFCPCtx == nil {
+		smContext.seidToPFCPCtx = make(map[uint64]seidPFCPRef)
+	}
+	smContext.seidToPFCPCtx[localSEID] = seidPFCPRef{key: key, nodeID: nodeID}
+}
+
 func (smContext *SMContext) GetNodeIDByLocalSEID(seid uint64) (nodeID NodeID) {
+	smContext.seidToPFCPCtxLock.RLock()
+	defer smContext.seidToPFCPCtxLock.RUnlock()
+	return smContext.seidToPFCPCtx[seid].nodeID
+}
+
+// GetPFCPContextKeyByLocalSEID returns the PFCPContext map key for the session whose local SEID is
+// seid, and whether such an entry exists. The key is the UPF address resolved once when the session
+// was allocated (AllocateLocalSEIDForDataPath) -- the same string the send paths look the PFCPContext
+// entry up by and that SendPFCPRules/AddPendingUPF record in PendingUPF. A PFCP response or send
+// failure must correlate back to PendingUPF through this stored key rather than by re-resolving the
+// NodeID: for an FQDN UPF the periodic DNS refresh (see ResolveNodeIdToIp) can move the address while
+// a request is in flight, and a re-resolved key would miss PendingUPF, leaving the awaited batch
+// pending forever and the create/modify/release FSM blocked on SBIPFCPCommunicationChan.
+//
+// Reads the seidToPFCPCtx index under seidToPFCPCtxLock rather than iterating PFCPContext: it is
+// called from handlers that do not hold SMLock, and a concurrent insert into PFCPContext would make
+// a live iteration a process-crashing fatal error. See seidToPFCPCtx's declaration.
+func (smContext *SMContext) GetPFCPContextKeyByLocalSEID(seid uint64) (key string, ok bool) {
+	smContext.seidToPFCPCtxLock.RLock()
+	defer smContext.seidToPFCPCtxLock.RUnlock()
+	ref, ok := smContext.seidToPFCPCtx[seid]
+	return ref.key, ok
+}
+
+// RemoteSEIDByLocalSEID returns the SEID the user-plane function assigned to the session
+// this element knows by seid.
+//
+// A PFCP message carries the SEID assigned by whoever receives it, so a request the UPF
+// sends arrives under this element's own SEID and the response to it has to go back under
+// the UPF's. Echoing the request's value instead -- which is what this element did, with a
+// TODO admitting it -- is inert only for as long as no cause is sent that makes the peer
+// read the field.
+func (smContext *SMContext) RemoteSEIDByLocalSEID(seid uint64) (uint64, bool) {
 	for _, pfcpCtx := range smContext.PFCPContext {
 		if pfcpCtx.LocalSEID == seid {
-			nodeID = pfcpCtx.NodeID
+			return pfcpCtx.RemoteSEID, true
 		}
 	}
 
-	return
+	return 0, false
 }
 
 func (smContext *SMContext) AllocateLocalSEIDForDataPath(dataPath *DataPath) {
@@ -569,6 +1246,9 @@ func (smContext *SMContext) AllocateLocalSEIDForDataPath(dataPath *DataPath) {
 				NodeID:    curDataPathNode.UPF.NodeID,
 				LocalSEID: allocatedSEID,
 			}
+			// Index the new entry by its local SEID so the SEID-keyed lookups need not iterate
+			// PFCPContext (seidToPFCPCtx's declaration explains why that iteration is unsafe).
+			smContext.recordPFCPCtxRef(allocatedSEID, NodeIDtoIP, curDataPathNode.UPF.NodeID)
 
 			seidSMContextMap.Store(allocatedSEID, smContext)
 
@@ -593,15 +1273,61 @@ func (smContext *SMContext) PutPDRtoPFCPSession(nodeID NodeID, pdrList map[strin
 	return nil
 }
 
+// PFCPContextKeyForNode returns the PFCPContext key of the session held on nodeID, and whether there
+// is one. The entry is matched on the NodeID it was created with, not on the node's address as it
+// resolves now: the key is the address resolved once, when the session was allocated, and an FQDN
+// UPF's address can move under the periodic DNS refresh (see ResolveNodeIdToIp) while the session is
+// still held. A key built from a fresh resolution then names no entry, and indexing the map with it
+// yields nil. The resolved address is the fallback, for an entry whose NodeID was not recorded.
+//
+// Iterates PFCPContext, so the caller holds SMLock, as it must to read the map at all.
+func (smContext *SMContext) PFCPContextKeyForNode(nodeID NodeID) (string, bool) {
+	for key, pfcpSessCtx := range smContext.PFCPContext {
+		if pfcpSessCtx != nil && pfcpSessCtx.NodeID.Equal(nodeID) {
+			return key, true
+		}
+	}
+
+	// Cached, not resolved: the caller holds SMLock, and resolving an FQDN missing from the cache is a
+	// DNS lookup with no timeout. An entry this function is asked for was keyed by an address already
+	// resolved once, so a name the cache does not hold has no entry to find by it.
+	key := nodeID.ResolveNodeIdToIpCached().String()
+	if pfcpSessCtx := smContext.PFCPContext[key]; pfcpSessCtx != nil {
+		return key, true
+	}
+
+	return "", false
+}
+
+// RemovePDRfromPFCPSession forgets pdr in the session held on nodeID. A node holding no session is
+// not an error: it is what a teardown finds when the session never reached the node, or when the
+// context has already been dropped.
 func (smContext *SMContext) RemovePDRfromPFCPSession(nodeID NodeID, pdr *PDR) {
-	NodeIDtoIP := nodeID.ResolveNodeIdToIp().String()
-	pfcpSessCtx := smContext.PFCPContext[NodeIDtoIP]
-	delete(pfcpSessCtx.PDRs, pdr.PDRID)
+	key, ok := smContext.PFCPContextKeyForNode(nodeID)
+	if !ok {
+		return
+	}
+	delete(smContext.PFCPContext[key].PDRs, pdr.PDRID)
+}
+
+// QueuePFCPVerdict puts verdict on SBIPFCPCommunicationChan for the exchange waiting on it, and
+// reports whether it was queued. It never blocks. The channel holds one verdict, and a deletion
+// response handler runs either on the UDP read loop or, in adapter mode, inline in the very
+// goroutine that will read the channel once it has sent every request -- a send that waits for room
+// there waits for a read that is behind it, with SMLock held. A verdict that finds the slot taken is
+// dropped: the waiter is already resumed, which is all a second one could do.
+func (smContext *SMContext) QueuePFCPVerdict(verdict PFCPSessionResponseStatus) bool {
+	select {
+	case smContext.SBIPFCPCommunicationChan <- verdict:
+		return true
+	default:
+		return false
+	}
 }
 
 func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint8) error {
 	dnnPDUSessionType := smContext.DnnConfiguration.PduSessionTypes
-	if dnnPDUSessionType == nil {
+	if !dnnPDUSessionType.HasDefaultSessionType() {
 		return fmt.Errorf("this SMContext[%s] has no subscription pdu session type info", smContext.Ref)
 	}
 
@@ -611,14 +1337,14 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 
 	for _, allowedPDUSessionType := range smContext.DnnConfiguration.PduSessionTypes.AllowedSessionTypes {
 		switch allowedPDUSessionType {
-		case models.PduSessionType_IPV4:
+		case models.PDUSESSIONTYPE_IPV4:
 			allowIPv4 = true
-		case models.PduSessionType_IPV6:
+		case models.PDUSESSIONTYPE_IPV6:
 			allowIPv6 = true
-		case models.PduSessionType_IPV4_V6:
+		case models.PDUSESSIONTYPE_IPV4_V6:
 			allowIPv4 = true
 			allowIPv6 = true
-		case models.PduSessionType_ETHERNET:
+		case models.PDUSESSIONTYPE_ETHERNET:
 			allowEthernet = true
 		}
 	}
@@ -644,40 +1370,39 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 	}
 
 	smContext.EstAcceptCause5gSMValue = 0
-	switch nasConvert.PDUSessionTypeToModels(requestedPDUSessionType) {
-	case models.PduSessionType_IPV4:
+	switch nasconv.PDUSessionTypeToModels(requestedPDUSessionType) {
+	case models.PDUSESSIONTYPE_IPV4:
 		if allowIPv4 {
-			smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_IPV4)
+			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV4)
 		} else {
 			return fmt.Errorf("PduSessionType_IPV4 is not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
-	case models.PduSessionType_IPV6:
+	case models.PDUSESSIONTYPE_IPV6:
 		if allowIPv6 {
-			smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_IPV6)
+			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV6)
 		} else {
 			return fmt.Errorf("PduSessionType_IPV6 is not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
-	case models.PduSessionType_IPV4_V6:
+	case models.PDUSESSIONTYPE_IPV4_V6:
 		if allowIPv4 && allowIPv6 {
-			smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_IPV4_V6)
+			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV4_V6)
 		} else if allowIPv4 {
-			smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_IPV4)
+			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV4)
 			smContext.EstAcceptCause5gSMValue = nasMessage.Cause5GSMPDUSessionTypeIPv4OnlyAllowed
 		} else if allowIPv6 {
-			smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_IPV6)
+			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_IPV6)
 			smContext.EstAcceptCause5gSMValue = nasMessage.Cause5GSMPDUSessionTypeIPv6OnlyAllowed
 		} else {
 			return fmt.Errorf("PduSessionType_IPV4_V6 is not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
-	case models.PduSessionType_ETHERNET:
+	case models.PDUSESSIONTYPE_ETHERNET:
 		if allowEthernet {
-			smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_ETHERNET)
+			smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_ETHERNET)
 		} else {
 			return fmt.Errorf("PduSessionType_ETHERNET is not allowed in DNN[%s] configuration", smContext.Dnn)
 		}
-	// Modified to fix the Unstructured Session type
-	case models.PduSessionType_UNSTRUCTURED:
-		smContext.SelectedPDUSessionType = nasConvert.ModelsToPDUSessionType(models.PduSessionType_UNSTRUCTURED)
+	case models.PDUSESSIONTYPE_UNSTRUCTURED:
+		smContext.SelectedPDUSessionType = nasconv.ModelsToPDUSessionType(models.PDUSESSIONTYPE_UNSTRUCTURED)
 		return fmt.Errorf("unstructured PDU Session type")
 	// End of Modification
 	default:
@@ -690,25 +1415,25 @@ func (smContext *SMContext) isAllowedPDUSessionType(requestedPDUSessionType uint
 
 // SelectedSessionRule - return the SMF selected session rule for this SM Context
 func (smContext *SMContext) SelectedSessionRule() *models.SessionRule {
-	logger.CtxLog.Infof("SelectedSessionRule len(smContext.SmPolicyUpdates): %v", len(smContext.SmPolicyUpdates))
+	logger.CtxLog.Debugf("SelectedSessionRule len(smContext.SmPolicyUpdates): %v", len(smContext.SmPolicyUpdates))
 
 	if len(smContext.SmPolicyUpdates) > 0 {
 		policyUpdate := smContext.SmPolicyUpdates[0]
 		if policyUpdate != nil {
-			logger.CtxLog.Infof("SelectedSessionRule smContext.SmPolicyUpdates[0]: %v", policyUpdate)
+			logger.CtxLog.Debugf("SelectedSessionRule smContext.SmPolicyUpdates[0]: %v", policyUpdate)
 			if policyUpdate.SessRuleUpdate != nil {
-				logger.CtxLog.Infof("SelectedSessionRule smContext.SmPolicyUpdates[0].SessRuleUpdate: %v", policyUpdate.SessRuleUpdate)
+				logger.CtxLog.Debugf("SelectedSessionRule smContext.SmPolicyUpdates[0].SessRuleUpdate: %v", policyUpdate.SessRuleUpdate)
 				if policyUpdate.SessRuleUpdate.ActiveSessRule != nil {
-					logger.CtxLog.Infof("SelectedSessionRule smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule: %v", policyUpdate.SessRuleUpdate.ActiveSessRule)
+					logger.CtxLog.Debugf("SelectedSessionRule smContext.SmPolicyUpdates[0].SessRuleUpdate.ActiveSessRule: %v", policyUpdate.SessRuleUpdate.ActiveSessRule)
 					return policyUpdate.SessRuleUpdate.ActiveSessRule
 				}
 			}
 		}
 	}
 
-	logger.CtxLog.Infof("SelectedSessionRule smContext.SmPolicyData: %v", smContext.SmPolicyData)
-	logger.CtxLog.Infof("SelectedSessionRule smContext.SmPolicyData.SmCtxtSessionRules: %v", smContext.SmPolicyData.SmCtxtSessionRules)
-	logger.CtxLog.Infof("SelectedSessionRule smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule: %v", smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule)
+	logger.CtxLog.Debugf("SelectedSessionRule smContext.SmPolicyData: %v", smContext.SmPolicyData)
+	logger.CtxLog.Debugf("SelectedSessionRule smContext.SmPolicyData.SmCtxtSessionRules: %v", smContext.SmPolicyData.SmCtxtSessionRules)
+	logger.CtxLog.Debugf("SelectedSessionRule smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule: %v", smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule)
 
 	return smContext.SmPolicyData.SmCtxtSessionRules.ActiveRule
 }
@@ -731,6 +1456,8 @@ func (smContextState SMContextState) String() string {
 		return "SmStatePfcpModify"
 	case SmStatePfcpRelease:
 		return "SmStatePfcpRelease"
+	case SmStateRelease:
+		return "SmStateRelease"
 	case SmStateN1N2TransferPending:
 		return "SmStateN1N2TransferPending"
 
@@ -740,44 +1467,62 @@ func (smContextState SMContextState) String() string {
 }
 
 func (smContext *SMContext) GeneratePDUSessionEstablishmentReject(cause string) *httpwrapper.Response {
-	var httpResponse *httpwrapper.Response
-	smContext.SubPduSessLog.Debugf("Generating PDU Session Establishment Reject for SUPI[%s] with Cause Key: [%s]", smContext.Supi, cause)
+	responseBody := models.NewPostSmContexts400Response()
+	responseBody.SetJsonData(models.SmContextCreateError{
+		Error: errors.ErrorType[cause],
+	})
+	httpResponse := &httpwrapper.Response{
+		Header: nil,
+		Status: int(*errors.ErrorType[cause].Status),
+		Body:   responseBody,
+	}
+
 	if buf, err := BuildGSMPDUSessionEstablishmentReject(
 		smContext,
 		errors.ErrorCause[cause]); err != nil {
-		smContext.SubPduSessLog.Debugf("Failed to build GSM NAS Reject message: %v", err)
-		httpResponse = &httpwrapper.Response{
-			Header: nil,
-			Status: int(errors.ErrorType[cause].Status),
-			Body: models.PostSmContextsErrorResponse{
-				JsonData: &models.SmContextCreateError{
-					Error:   errors.ErrorType[cause],
-					N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
-				},
-			},
-		}
+		return httpResponse
 	} else {
-		smContext.SubPduSessLog.Debugf("Successfully built NAS Reject message (Size: %d bytes). Returning HTTP Status: %d", len(buf), int(errors.ErrorType[cause].Status))
-		httpResponse = &httpwrapper.Response{
-			Header: nil,
-			Status: int(errors.ErrorType[cause].Status),
-			Body: models.PostSmContextsErrorResponse{
-				JsonData: &models.SmContextCreateError{
-					Error:   errors.ErrorType[cause],
-					N1SmMsg: &models.RefToBinaryData{ContentId: "n1SmMsg"},
-				},
-				BinaryDataN1SmMessage: buf,
-			},
+		tmpFile, err := util.CreatePayloadTempFile(buf)
+		if err != nil {
+			logger.PduSessLog.Errorln(err)
+		} else {
+			body := httpResponse.Body.(*models.PostSmContexts400Response)
+			body.SetBinaryDataN1SmMessage(tmpFile)
+			jsonData := body.GetJsonData()
+			jsonData.SetN1SmMsg(models.RefToBinaryData{ContentId: "n1SmMsg"})
+			body.SetJsonData(jsonData)
 		}
 	}
 
 	return httpResponse
 }
 
+// CommitSmPolicyDecision applies or discards the pending policy update, taking SMLock itself.
+//
+// Callers that already hold SMLock must use CommitSmPolicyDecisionLocked instead. SMLock is a
+// plain mutex and is not reentrant, so calling this from under it deadlocks the session — and
+// because the update path holds the lock with a defer, the session stays wedged and its HTTP
+// handler never returns.
 func (smContext *SMContext) CommitSmPolicyDecision(status bool) error {
-	// Lock SM context
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
+	return smContext.CommitSmPolicyDecisionLocked(status)
+}
+
+// CommitSmPolicyDecisionLocked is CommitSmPolicyDecision for a caller that already holds SMLock.
+func (smContext *SMContext) CommitSmPolicyDecisionLocked(status bool) error {
+	if len(smContext.SmPolicyUpdates) == 0 {
+		// Nothing pending. Reachable whenever a message that commits or discards arrives without
+		// a modification in flight — a retransmitted PDU SESSION MODIFICATION COMPLETE is the
+		// ordinary case — and indexing here would take the SMF down.
+		outcome := "discard"
+		if status {
+			outcome = "commit"
+		}
+
+		logger.CtxLog.Warnf("no pending SM policy update to %s", outcome)
+		return nil
+	}
 
 	if status {
 		err := qos.CommitSmPolicyDecision(&smContext.SmPolicyData, smContext.SmPolicyUpdates[0])
@@ -797,27 +1542,48 @@ func (smContext *SMContext) CommitSmPolicyDecision(status bool) error {
 }
 
 func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
-	if smContext.SMContextState != SmStateActive || smContext.Tunnel == nil || len(smContext.Tunnel.DataPathPool) <= 1 {
-		return "", ""
+	var upfName, upfIP string
+	// Keyed on Tunnel/data-path presence rather than SMContextState: the state field already
+	// reflects whichever side of the transition PublishSmCtxtInfo is called on, so gating on
+	// SmStateActive here would drop the UPF the session is leaving on every disconnect event.
+	// The default path is resolved by lookup rather than assuming pool key 1, since a tunnel
+	// can exist with no data path yet (e.g. the no-available-path failure in
+	// PDUSessionSMContextCreate), in which case there's nothing to report.
+	if smContext.Tunnel == nil {
+		// releaseTunnel already cleared the tunnel by the time RemoveSMContext publishes the
+		// terminal disconnect event; fall back to the UPF this last resolved to rather than
+		// reporting none.
+		return smContext.lastUpfName, smContext.lastUpfIP
 	}
-	dataPath := smContext.Tunnel.DataPathPool[1]
-	if dataPath == nil || dataPath.FirstDPNode == nil || dataPath.FirstDPNode.UPF == nil {
-		return "", ""
+	defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
+	if defaultPath == nil || defaultPath.FirstDPNode == nil || defaultPath.FirstDPNode.UPF == nil {
+		return smContext.lastUpfName, smContext.lastUpfIP
 	}
-	dpNode := dataPath.FirstDPNode
-	if dpNode == nil || dpNode.UPF == nil {
-		return "", ""
-	}
+	upf := defaultPath.FirstDPNode.UPF
 
-	// Set UPF FQDN name if provided else IP-address.
-	if dpNode.UPF.NodeID.NodeIdType == NodeIdTypeFqdn {
-		name = strings.Split(string(dpNode.UPF.NodeID.NodeIdValue), ".")[0]
-		ip = dpNode.UPF.NodeID.ResolveNodeIdToIp().String()
+	// Set UPF FQDN name if provided else IP-address
+	if upf.NodeID.NodeIdType == NodeIdTypeFqdn {
+		upfName = string(upf.NodeID.NodeIdValue)
+		upfName = strings.Split(upfName, ".")[0]
+		// Cache-only lookup: this runs under SMLock on every state transition, so a
+		// synchronous DNS resolution here (as ResolveNodeIdToIp would do on a cache miss)
+		// could block release/modify/create request goroutines on a slow/unresponsive resolver.
+		if ip := upf.NodeID.ResolveNodeIdToIpCached(); ip != nil {
+			upfIP = ip.String()
+		}
 	} else {
-		name = dpNode.UPF.GetUPFIP()
-		ip = name
+		upfName = upf.GetUPFIP()
+		upfIP = upf.GetUPFIP()
 	}
-	return name, ip
+	if upfIP == "" {
+		// A transient FQDN cache miss with the tunnel still present (e.g. HandlePduSessionContextReplacement
+		// calls RemoveSMContext, which publishes the terminal event, before releaseTunnel runs): fall
+		// back to the last resolved UPF instead of reporting none for this event.
+		return smContext.lastUpfName, smContext.lastUpfIP
+	}
+	// Not updated on a miss (handled above): the snapshot must only ever hold a fully resolved UPF.
+	smContext.lastUpfName, smContext.lastUpfIP = upfName, upfIP
+	return upfName, upfIP
 }
 
 // PublishSmCtxtInfo updates SMF-owned live subscriber and session metrics.
@@ -833,12 +1599,11 @@ func (smContext *SMContext) PublishSmCtxtInfo() {
 	}
 	subscriber.SmfSubState, op = mapPduSessStateToMetricStateAndOp(smContext.SMContextState)
 	if smContext.Snssai != nil {
-		subscriber.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
+		subscriber.Slice = "sd:" + smContext.Snssai.GetSd() + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
 	}
 	subscriber.Dnn = smContext.Dnn
 	subscriber.UpfName, _ = smContext.getSmCtxtUpf()
 	subscriber.SmfIp = SMF_Self().PodIp
-
 	metrics.UpdateLiveSubscriber(
 		smContext.Ref, subscriber.Imsi, subscriber.IPAddress, subscriber.SmfSubState,
 		subscriber.SmfIp, subscriber.Dnn, subscriber.Slice, subscriber.UpfName,
@@ -849,7 +1614,12 @@ func (smContext *SMContext) PublishSmCtxtInfo() {
 func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.SubscriberOp) {
 	switch state {
 	case SmStateInit:
-		return IDLE, mi.SubsOpAdd
+		// Never the terminal transition: teardown paths (a PFCP send failure while
+		// SmStatePfcpCreatePending, the UE-driven release complete, the duplicate-PDU-ID
+		// path) all call ChangeState(SmStateInit) immediately before RemoveSMContext enters
+		// SmStateRelease, which is what actually removes the session and reports Del.
+		// Reporting Del here too would double it; report the in-progress Mod instead.
+		return IDLE, mi.SubsOpMod
 	case SmStateActivePending:
 		return IDLE, mi.SubsOpMod
 	case SmStateActive:
@@ -859,11 +1629,20 @@ func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.Subscri
 	case SmStateModify:
 		return CONNECTED, mi.SubsOpMod
 	case SmStatePfcpCreatePending:
-		return IDLE, mi.SubsOpMod
+		// Only reachable from SmStateInit (a brand-new PDU session waiting on its first
+		// PFCP session establishment), so this is always the subscriber's initial create.
+		return IDLE, mi.SubsOpAdd
 	case SmStatePfcpModify:
 		return CONNECTED, mi.SubsOpMod
 	case SmStatePfcpRelease:
-		return DISCONNECTED, mi.SubsOpDel
+		// Releasing the PFCP session is the start of teardown, not its completion: this can
+		// still roll back to SmStateActive (PFCP release timeout/failure) or continue on to
+		// SmStateInActivePending without the session ever being removed. Reporting a Del here
+		// as well as on the SmStateRelease transition that follows would tell downstream
+		// consumers about a deletion that may not happen, and doubles the one that does.
+		// SmStateRelease - reached only via RemoveSMContext, which also deletes the pool
+		// entry - is the sole terminal transition that reports Del.
+		return IDLE, mi.SubsOpMod
 	case SmStateRelease:
 		return DISCONNECTED, mi.SubsOpDel
 	case SmStateN1N2TransferPending:
@@ -871,4 +1650,31 @@ func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.Subscri
 	default:
 		return "unknown", mi.SubsOpDel
 	}
+}
+
+// StopT3591 stops the modification retransmission timer if one is running.
+//
+// The caller must hold SMLock. NwModificationPending and T3591 are session state like any other
+// here, and every current call site is already under it: the N1 and N2 update handlers run under
+// the lock HandlePDUSessionSMContextUpdate takes, and startT3591Locked is documented as requiring
+// it. There is deliberately no unlocked variant - SMLock is not reentrant, so one taken here would
+// wedge the session for its callers.
+//
+// It is idempotent, and safe to call when no modification is in flight, because both happen: an
+// acknowledgement can arrive after the timer has already abandoned the procedure, and a UE can
+// retransmit that acknowledgement.
+func (smContext *SMContext) StopT3591() {
+	// Cleared before the nil check, not after: the network's procedure is pending from the moment
+	// it commits, which is a PFCP round trip before T3591 is armed. A terminus reached inside that
+	// window still has to settle the session.
+	smContext.NwModificationPending = false
+	if smContext.T3591 == nil {
+		return
+	}
+	// Cancel, not Stop: the caller holds SMLock, which T3591's retransmission callback takes, and Stop
+	// would wait for that callback's goroutine -- which may be blocked on the lock -- until its
+	// timeout. A late callback instead checks, under SMLock, that its timer is still the session's
+	// T3591, and dropping the handle below is what makes a late one find it is not.
+	smContext.T3591.Cancel()
+	smContext.T3591 = nil
 }

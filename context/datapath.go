@@ -7,16 +7,17 @@
 package context
 
 import (
-	"errors"
 	"fmt"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 
+	"github.com/omec-project/nas/v2/nasType"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/util"
-	"github.com/omec-project/util/util_3gpp"
 )
 
 // GTPTunnel represents the GTP tunnel information
@@ -123,8 +124,15 @@ func (node *DataPathNode) ActivateUpLinkTunnel(smContext *SMContext) error {
 
 	destUPF := node.UPF
 
-	// Iterate through PCC Rules to install PDRs
-	pccRuleUpdate := smContext.SmPolicyUpdates[0].PccRuleUpdate
+	// Iterate through PCC Rules to install PDRs.
+	//
+	// There may be no pending update: the user plane is also rebuilt when an undelivered
+	// modification is reverted, and reverting discards the update first. Indexing unconditionally
+	// takes the SMF down on that path.
+	var pccRuleUpdate *qos.PccRulesUpdate
+	if len(smContext.SmPolicyUpdates) > 0 {
+		pccRuleUpdate = smContext.SmPolicyUpdates[0].PccRuleUpdate
+	}
 
 	if pccRuleUpdate != nil {
 		addRules := pccRuleUpdate.GetAddPccRuleUpdate()
@@ -132,18 +140,27 @@ func (node *DataPathNode) ActivateUpLinkTunnel(smContext *SMContext) error {
 		for name, rule := range addRules {
 			logger.CtxLog.Debugf("[DP][ActivateUpLinkTunnel] [PDR][Build] Rule=%s Supi=%s ", name, smContext.Supi)
 			if pdr, err = destUPF.BuildCreatePdrFromPccRule(rule); err == nil {
-				logger.CtxLog.Infof("[DP][ActivateUpLinkTunnel][PDR][Success] Rule=%s PDRID=%d Supi=%s", name, pdr.PDRID, smContext.Supi)
+				qosRef := ""
+				if len(rule.RefQosData) > 0 {
+					qosRef = rule.RefQosData[0]
+				}
+				tcRef := ""
+				if len(rule.RefTcData) > 0 {
+					tcRef = rule.RefTcData[0]
+				}
 				// Add PCC Rule Qos Data QER
-				if flowQer, err = node.CreatePccRuleQer(smContext, rule.RefQosData[0], rule.RefTcData[0]); err == nil {
-					logger.CtxLog.Debugf("[DP][ActivateUpLinkTunnel][QER][Success] Rule=%s QERID=%d QosRef=%s TcRef=%s Supi=%s", name, flowQer.QERID, rule.RefQosData[0], rule.RefTcData[0], smContext.Supi)
+				if flowQer, err = node.CreatePccRuleQer(smContext, qosRef, tcRef); err == nil && flowQer != nil {
 					pdr.QER = append(pdr.QER, flowQer)
-				} else {
-					logger.CtxLog.Errorf("[DP][ActivateUpLinkTunnel][QER][Error] Rule=%s err=%v Supi=%s", name, err, smContext.Supi)
+				} else if err != nil {
+					logger.PduSessLog.Warnf("skip PCC-rule QER for rule %s: %v", name, err)
 				}
 				// Set PDR in Tunnel
 				node.UpLinkTunnel.PDR[name] = pdr
 			} else {
-				logger.CtxLog.Errorf("[DP][ActivateUpLinkTunnel][PDR][Error] Rule=%s err=%v Supi=%s", name, err, smContext.Supi)
+				// A rule that cannot be described is dropped from the uplink, and silently before:
+				// the traffic it was to match is then handled by whatever rule remains, with
+				// nothing said about it anywhere.
+				logger.PduSessLog.Warnf("skip PCC rule %s on the uplink: %v", name, err)
 			}
 		}
 	} else {
@@ -176,22 +193,47 @@ func (node *DataPathNode) ActivateDownLinkTunnel(smContext *SMContext) error {
 	node.DownLinkTunnel.DestEndPoint = node
 
 	destUPF := node.UPF
-	logger.CtxLog.Debugf("[DP][ActivateDownLinkTunnel][Enter] Supi=%s  UPF=%s NodePtr=%p", smContext.Supi, node.UPF.NodeID.ResolveNodeIdToIp().String(), node)
-	// Iterate through PCC Rules to install PDRs
-	pccRuleUpdate := smContext.SmPolicyUpdates[0].PccRuleUpdate
+	// Iterate through PCC Rules to install PDRs.
+	//
+	// There may be no pending update: the user plane is also rebuilt when an undelivered
+	// modification is reverted, and reverting discards the update first. Indexing unconditionally
+	// takes the SMF down on that path.
+	var pccRuleUpdate *qos.PccRulesUpdate
+	if len(smContext.SmPolicyUpdates) > 0 {
+		pccRuleUpdate = smContext.SmPolicyUpdates[0].PccRuleUpdate
+	}
 	if pccRuleUpdate != nil {
 		addRules := pccRuleUpdate.GetAddPccRuleUpdate()
 		logger.CtxLog.Debugf("[DP][ActivateDownLinkTunnel] UPF=%s Found %d PCC Rules Supi=%s ", node.UPF.NodeID.ResolveNodeIdToIp().String(), len(addRules), smContext.Supi)
 		for name, rule := range addRules {
 			logger.CtxLog.Debugf("[DP][ActivateDownLinkTunnel][PDRBuild] Supi=%s Rule=%s UPF=%s", smContext.Supi, name, node.UPF.NodeID.ResolveNodeIdToIp().String())
 			if pdr, err = destUPF.BuildCreatePdrFromPccRule(rule); err == nil {
+				// The references are optional, exactly as on the uplink path above: a PCC rule
+				// that names neither is a rule with no QoS data of its own, not a reason to index
+				// past the end of an empty slice and take the SMF down.
+				qosRef := ""
+				if len(rule.RefQosData) > 0 {
+					qosRef = rule.RefQosData[0]
+				}
+
+				tcRef := ""
+				if len(rule.RefTcData) > 0 {
+					tcRef = rule.RefTcData[0]
+				}
+
 				// Add PCC Rule Qos Data QER
-				if flowQer, err = node.CreatePccRuleQer(smContext, rule.RefQosData[0], rule.RefTcData[0]); err == nil {
-					logger.CtxLog.Debugf("[DP][ActivateDownLinkTunnel][[QER][Success] Supi=%s  Rule=%s QERID=%d QosRef=%s TcRef=%s", smContext.Supi, name, flowQer.QERID, rule.RefQosData[0], rule.RefTcData[0])
+				if flowQer, err = node.CreatePccRuleQer(smContext, qosRef, tcRef); err == nil && flowQer != nil {
 					pdr.QER = append(pdr.QER, flowQer)
+				} else if err != nil {
+					logger.PduSessLog.Warnf("skip PCC-rule QER for rule %s: %v", name, err)
 				}
 				// Set PDR in Tunnel
 				node.DownLinkTunnel.PDR[name] = pdr
+			} else {
+				// A rule that cannot be described is dropped from the downlink, and silently before:
+				// the traffic it was to match is then handled by whatever rule remains, with
+				// nothing said about it anywhere.
+				logger.PduSessLog.Warnf("skip PCC rule %s on the downlink: %v", name, err)
 			}
 		}
 	} else {
@@ -225,6 +267,13 @@ func (node *DataPathNode) DeactivateUpLinkTunnel(smContext *SMContext) {
 			// Remove PDR from PFCP Session
 			smContext.RemovePDRfromPFCPSession(node.UPF.NodeID, pdr)
 
+			if smContext.restoredFromStore {
+				// Its rules were allocated by an earlier incarnation, and this one may have given
+				// the same identifiers to a live session since: freeing them, or removing what the
+				// UPF's pools hold under them, would take them from that session.
+				continue
+			}
+
 			// Remove of UPF
 			err := node.UPF.RemovePDR(pdr)
 			if err != nil {
@@ -257,7 +306,11 @@ func (node *DataPathNode) DeactivateUpLinkTunnel(smContext *SMContext) {
 			}
 		}
 	}
-	node.DownLinkTunnel = &GTPTunnel{}
+	// The uplink's own tunnel. Resetting the downlink from here emptied its PDR map before
+	// DeactivateDownLinkTunnel had walked it, so every downlink PDR, FAR and QER stayed allocated
+	// on the user plane for the life of the process -- on ordinary session release as much as on
+	// the rollback below.
+	node.UpLinkTunnel = &GTPTunnel{}
 }
 
 func (node *DataPathNode) DeactivateDownLinkTunnel(smContext *SMContext) {
@@ -267,6 +320,13 @@ func (node *DataPathNode) DeactivateDownLinkTunnel(smContext *SMContext) {
 
 			// Remove PDR from PFCP Session
 			smContext.RemovePDRfromPFCPSession(node.UPF.NodeID, pdr)
+
+			if smContext.restoredFromStore {
+				// Its rules were allocated by an earlier incarnation, and this one may have given
+				// the same identifiers to a live session since: freeing them, or removing what the
+				// UPF's pools hold under them, would take them from that session.
+				continue
+			}
 
 			// Remove from UPF
 			err := node.UPF.RemovePDR(pdr)
@@ -349,6 +409,80 @@ func (dataPathPool DataPathPool) GetDefaultPath() (dataPath *DataPath) {
 	return
 }
 
+// FindNode returns the node on this data path whose UPF is configured with nodeID, or nil if none is.
+//
+// The match is on the configured NodeID (NodeID.Equal), not on a resolved address: a response's UPF
+// and the node describing it share the same configured NodeID, so comparing those identities
+// correlates them without resolving either -- even for an FQDN UPF whose address has drifted since
+// dispatch. An earlier version resolved both sides to an IP and compared the strings; a DNS refresh
+// landing between the caller's resolution and this one made the same configured UPF fail to match, so
+// its F-TEID update was skipped while its acceptance still counted -- and a successful create could
+// then advertise the access tunnel's old TEID. Used to apply an establishment response's F-TEID to the
+// node that actually sent it, instead of assuming it is the access node.
+func (dataPath *DataPath) FindNode(nodeID NodeID) *DataPathNode {
+	for node := dataPath.FirstDPNode; node != nil; node = node.Next() {
+		if node.UPF != nil && node.UPF.NodeID.Equal(nodeID) {
+			return node
+		}
+	}
+	return nil
+}
+
+// OwnsUplinkPDR reports whether pdrID is one of the PDRs of this node's uplink tunnel.
+func (node *DataPathNode) OwnsUplinkPDR(pdrID uint16) bool {
+	if node == nil || node.UpLinkTunnel == nil {
+		return false
+	}
+	for _, pdr := range node.UpLinkTunnel.PDR {
+		if pdr != nil && pdr.PDRID == pdrID {
+			return true
+		}
+	}
+	return false
+}
+
+// FindNode returns the node, across every path in the pool, that the establishment response from
+// nodeID describes, or nil if the UPF is on none of them.
+//
+// A response can come from a UPF that sits only on a non-default path (SendPFCPRules sends to every
+// activated path, and EstablishPSA2 to the branch's activating path, which is a pool member), so
+// searching the default path alone rejects valid answers. pdrID is the PDR the response created; a
+// UPF shared by several paths has one tunnel per path, and the node whose tunnel owns that PDR is the
+// one the F-TEID belongs to. When no tunnel claims the PDR (or pdrID is unknown) the first matching
+// node is returned, preferring the default path, so the choice does not depend on map order.
+func (dataPathPool DataPathPool) FindNode(nodeID NodeID, pdrID uint16, havePDRID bool) *DataPathNode {
+	keys := make([]int64, 0, len(dataPathPool))
+	for key := range dataPathPool {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		pi, pj := dataPathPool[keys[i]], dataPathPool[keys[j]]
+		if pi != nil && pj != nil && pi.IsDefaultPath != pj.IsDefaultPath {
+			return pi.IsDefaultPath
+		}
+		return keys[i] < keys[j]
+	})
+
+	var fallback *DataPathNode
+	for _, key := range keys {
+		path := dataPathPool[key]
+		if path == nil {
+			continue
+		}
+		node := path.FindNode(nodeID)
+		if node == nil {
+			continue
+		}
+		if havePDRID && node.OwnsUplinkPDR(pdrID) {
+			return node
+		}
+		if fallback == nil {
+			fallback = node
+		}
+	}
+	return fallback
+}
+
 func (dataPath *DataPath) String() string {
 	firstDPNode := dataPath.FirstDPNode
 
@@ -392,7 +526,7 @@ func (dataPath *DataPath) validateDataPathUpfStatus() error {
 		if curDataPathNode.UPF.UPFStatus != AssociatedSetUpSuccess {
 			logger.PduSessLog.Errorf("UPF [%v] in DataPath not associated",
 				curDataPathNode.UPF.NodeID.ResolveNodeIdToIp().String())
-			return errors.New("UPF not associated in DataPath")
+			return fmt.Errorf("UPF not associated in DataPath")
 		}
 	}
 	return nil
@@ -421,13 +555,25 @@ func (dataPath *DataPath) ActivateUlDlTunnel(smContext *SMContext) error {
 }
 
 func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData string, tcData string) (*QER, error) {
+	// A rule's QER is built from the update that carries the rule, so there is nothing to build
+	// from when none is pending. Reported rather than returned as an empty success: the caller
+	// appends what it gets to the PDR, and a nil there is dereferenced later by the PFCP builders.
+	if len(smContext.SmPolicyUpdates) == 0 {
+		return nil, fmt.Errorf("no pending SM policy update for UE [%s]: the rule's QER cannot be built", smContext.Supi)
+	}
+	// Read as the session will have them once the update is applied, not from the decision alone:
+	// a decision that repeats a rule can leave out QoS data or traffic control data it does not
+	// change, and a QER built without them failed for the one or opened a closed gate for the other.
 	smPolicyDec := smContext.SmPolicyUpdates[0].SmPolicyDecision
-	refQos := qos.GetQoSDataFromPolicyDecision(smPolicyDec, qosData)
-	tc := qos.GetTcDataFromPolicyDecision(smPolicyDec, tcData)
+	refQos := qos.DecidedQosData(smPolicyDec, &smContext.SmPolicyData, qosData)
+	tc := qos.DecidedTcData(smPolicyDec, &smContext.SmPolicyData, tcData)
+	if refQos == nil {
+		return nil, fmt.Errorf("missing QoS data reference %q", qosData)
+	}
 
 	// Get Flow Status
 	gateStatus := GateOpen
-	if tc != nil && tc.FlowStatus == models.FlowStatus_DISABLED {
+	if tc != nil && tc.GetFlowStatus() == models.FLOWSTATUS_DISABLED {
 		gateStatus = GateClose
 	}
 
@@ -445,10 +591,48 @@ func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData strin
 			DLGate: gateStatus,
 		}
 
-		// Rates
+		// The session rule supplies the fallback rate when the QoS data names none. It can be
+		// absent: a modification that adds a PCC rule without changing session rules leaves
+		// SessRuleUpdate nil, and SelectedSessionRule then falls back to the committed active
+		// rule, which is itself nil on a session that never had one. Dereferencing it takes the
+		// SMF down on the ordinary case of an application function adding a flow mid-session.
+		var ulMbr, dlMbr string
+		if sessRule := smContext.SelectedSessionRule(); sessRule != nil && sessRule.AuthSessAmbr != nil {
+			ulMbr = sessRule.AuthSessAmbr.Uplink
+			dlMbr = sessRule.AuthSessAmbr.Downlink
+		} else {
+			logger.PduSessLog.Warnf("no session-level AMBR for UE [%s]; the flow's own rates are the only bound",
+				smContext.Supi)
+		}
+		// Trimmed, as BuildGBR trims the guaranteed rates: a value that is only whitespace is
+		// unconfigured and falls back to the session AMBR, as the gNB's maximum rate does, rather
+		// than normalizing to nothing and capping the flow at 0 kbps.
+		if maxbrUl := strings.TrimSpace(refQos.GetMaxbrUl()); maxbrUl != "" {
+			ulMbr = maxbrUl
+		}
+		if maxbrDl := strings.TrimSpace(refQos.GetMaxbrDl()); maxbrDl != "" {
+			dlMbr = maxbrDl
+		}
+
+		// Rates, normalized as the guaranteed ones are: a policy's "10.0 Mbps" or "10Mbps" read
+		// raw is 0 kbps. Policy updates build their QERs here, and the builder they used before
+		// normalized.
 		newQER.MBR = &MBR{
-			ULMBR: util.BitRateTokbps(refQos.MaxbrUl),
-			DLMBR: util.BitRateTokbps(refQos.MaxbrDl),
+			ULMBR: util.BitRateTokbps(util.NormalizeBitRate(ulMbr)),
+			DLMBR: util.BitRateTokbps(util.NormalizeBitRate(dlMbr)),
+		}
+
+		// The guaranteed rate is programmed here as well as on the policy-update path. Setting it
+		// only there means a configured guarantee reaches the UPF on a policy edit and is silently
+		// dropped when the session is established, so it disappears whenever the UE re-attaches —
+		// which reads as intermittent rather than as unimplemented. Unlike the maximum rate there
+		// is no session-level fallback: a guarantee is a commitment to one flow, and the session
+		// AMBR is a ceiling on all of them.
+		if newQER.GBR = BuildGBR(refQos); newQER.GBR != nil {
+			logger.PduSessLog.Infof("CreatePccRuleQer: GBR set [UL=%d kbps, DL=%d kbps] for QoSId [%s]",
+				newQER.GBR.ULGBR, newQER.GBR.DLGBR, refQos.GetQosId())
+		} else {
+			logger.PduSessLog.Infof("CreatePccRuleQer: no GBR configured for QoSId [%s]", refQos.GetQosId())
 		}
 
 		flowQER = newQER
@@ -457,15 +641,39 @@ func (dpNode *DataPathNode) CreatePccRuleQer(smContext *SMContext, qosData strin
 	return flowQER, nil
 }
 
+// CreateSessRuleQer builds the session-level QER, the one every PDR on the path carries.
+//
+// It returns a QER or an error, never a nil QER with no error: ActivateTunnelAndPDR appends what
+// it returns to every PDR without looking, and the PFCP builders dereference each one, so a nil
+// handed back as success moves the failure somewhere that cannot say what went wrong.
 func (dpNode *DataPathNode) CreateSessRuleQer(smContext *SMContext) (*QER, error) {
 	var flowQER *QER
 
+	// The session-level rate is the session rule's, and there is no session-level QER without it.
+	// It can be absent: a modification that adds a PCC rule without changing session rules leaves
+	// SessRuleUpdate nil, and the fallback to the committed active rule is itself nil on a session
+	// that never had one.
 	sessionRule := smContext.SelectedSessionRule()
+	if sessionRule == nil || sessionRule.AuthSessAmbr == nil {
+		return nil, fmt.Errorf("no session-level AMBR for UE [%s]: the session QER cannot be built", smContext.Supi)
+	}
 
-	// Get Default Qos-Data for the session
-	smPolicyDec := smContext.SmPolicyUpdates[0].SmPolicyDecision
+	// The default QoS flow comes from the pending update where there is one and from committed
+	// state otherwise. The user plane is also rebuilt with nothing pending -- reverting an
+	// undelivered modification discards the update first -- and indexing there took the SMF down.
+	// A pending decision need not repeat a default flow it leaves unchanged, and then the committed
+	// one is the session's.
+	var defQosData *models.QosData
+	if len(smContext.SmPolicyUpdates) > 0 {
+		defQosData = qos.GetDefaultQoSDataFromPolicyDecision(smContext.SmPolicyUpdates[0].SmPolicyDecision)
+	}
+	if defQosData == nil {
+		defQosData = qos.GetCommittedDefaultQosData(&smContext.SmPolicyData)
+	}
 
-	defQosData := qos.GetDefaultQoSDataFromPolicyDecision(smPolicyDec)
+	if defQosData == nil {
+		return nil, fmt.Errorf("no default QoS flow for UE [%s]: the session QER cannot be built", smContext.Supi)
+	}
 	if newQER, err := dpNode.UPF.AddQER(); err != nil {
 		logger.PduSessLog.Errorln("new QER failed")
 		return nil, err
@@ -486,101 +694,25 @@ func (dpNode *DataPathNode) CreateSessRuleQer(smContext *SMContext) (*QER, error
 	return flowQER, nil
 }
 
-// CreateDedicatedQosQer creates a dedicated QER (QoS Enforcement Rule) for a PDU session in the given UPF.
-// It processes the SM Policy decision for the UE and creates QERs for each dedicated QoS flow (non-default).
-func (dpNode *DataPathNode) CreateDedicatedQosQer(smContext *SMContext) (*QER, error) {
-	var createdQER *QER
-
-	// Log start of QER creation
-	logger.PduSessLog.Infof("CreateDedicatedQosQer: start for UE [%s], PDU Session ID [%d]",
-		smContext.Supi, smContext.PDUSessionID)
-
-	smPolicyDec := smContext.SmPolicyUpdates[0].SmPolicyDecision
-	logger.PduSessLog.Infof("CreateDedicatedQosQer: total QoSData entries = %d", len(smPolicyDec.QosDecs))
-
-	// Iterate over all QoSData in SM Policy decision
-	for qosID, qosData := range smPolicyDec.QosDecs {
-		// Skip default QoS flows
-		if qosData.DefQosFlowIndication {
-			logger.PduSessLog.Infof("CreateDedicatedQosQer: skipping default QoSData [QosId=%s]", qosID)
-			continue
-		}
-
-		logger.PduSessLog.Infof("CreateDedicatedQosQer: processing dedicated QoSData [QosId=%s, 5QI=%d]", qosData.QosId, qosData.Var5qi)
-
-		// Attempt to add a new QER in the UPF
-		if newQER, err := dpNode.UPF.AddQER(); err != nil {
-			// Error creating QER
-			logger.PduSessLog.Errorf("CreateDedicatedQosQer: AddQER failed for UE [%s], QoSId [%s], error: %v",
-				smContext.Supi, qosData.QosId, err)
-			return nil, err
-		} else {
-			// Successfully created QER, set QFI
-			newQER.QFI.QFI = qos.GetQosFlowIdFromQosId(qosData.QosId)
-
-			// Set GateStatus: open UL and DL gates by default
-			newQER.GateStatus = &GateStatus{
-				ULGate: GateOpen,
-				DLGate: GateOpen,
-			}
-
-			// Set Guaranteed Bit Rate (GBR) if configured
-			if qosData.GbrUl != "" && qosData.GbrDl != "" {
-				newQER.GBR = &GBR{
-					ULGBR: util.BitRateTokbps(util.NormalizeBitRate(qosData.GbrUl)),
-					DLGBR: util.BitRateTokbps(util.NormalizeBitRate(qosData.GbrDl)),
-				}
-				logger.PduSessLog.Infof("CreateDedicatedQosQer: GBR set [UL=%d kbps, DL=%d kbps]",
-					newQER.GBR.ULGBR, newQER.GBR.DLGBR)
-			} else {
-				logger.PduSessLog.Infof("CreateDedicatedQosQer: no GBR configured for QoSId [%s]", qosData.QosId)
-			}
-
-			// Set Maximum Bit Rate (MBR) if configured
-			if qosData.MaxbrUl != "" && qosData.MaxbrDl != "" {
-				newQER.MBR = &MBR{
-					ULMBR: util.BitRateTokbps(util.NormalizeBitRate(qosData.MaxbrUl)),
-					DLMBR: util.BitRateTokbps(util.NormalizeBitRate(qosData.MaxbrDl)),
-				}
-				logger.PduSessLog.Infof("CreateDedicatedQosQer: MBR set [UL=%d kbps, DL=%d kbps]",
-					newQER.MBR.ULMBR, newQER.MBR.DLMBR)
-			} else {
-				logger.PduSessLog.Infof("CreateDedicatedQosQer: no MBR configured for QoSId [%s]", qosData.QosId)
-			}
-
-			// Log the created QER
-			logger.PduSessLog.Infof("CreateDedicatedQosQer: QER created [QER-ID=%d, QFI=%d] for UE [%s], QoSId [%s]",
-				newQER.QERID, newQER.QFI.QFI, smContext.Supi, qosData.QosId)
-
-			// Track the last created QER
-			createdQER = newQER
-		}
+// ueIpAddressIE builds the UE IP Address IE for a PDI of this session.
+//
+// A UPF that allocates is asked to choose (CHV4), except for a session on a staticIpInfo address:
+// that one is named, or the UPF allocates over it and the SMF adopts its choice.
+//
+// Where the UPF allocates, a staticIpInfo address has to be outside the UPF's own pool. PFCP
+// cannot reserve it there, and the SMF cannot check it: the UPF's pool is not signalled over N4.
+func ueIpAddressIE(smContext *SMContext, upf *UPF) UEIPAddress {
+	if upf.IsUpfSupportUeIpAddrAlloc() && !smContext.HasStaticUeIpAddr() {
+		return UEIPAddress{CHV4: true}
 	}
 
-	// If no dedicated QER was created, log a warning
-	if createdQER == nil {
-		logger.PduSessLog.Warnf("CreateDedicatedQosQer: no dedicated QER created for UE [%s]", smContext.Supi)
-		return nil, nil
-	}
-
-	// Log success with last created QER
-	logger.PduSessLog.Infof("CreateDedicatedQosQer: success, last created QER [QER-ID=%d, QFI=%d] for UE [%s]",
-		createdQER.QERID, createdQER.QFI.QFI, smContext.Supi)
-
-	return createdQER, nil
+	return UEIPAddress{V4: true, Ipv4Address: smContext.PDUAddress.Ip.To4()}
 }
 
 // ActivateUpLinkPdr
 func (dpNode *DataPathNode) ActivateUpLinkPdr(smContext *SMContext, defQER *QER, defPrecedence uint32) error {
-	logger.PduSessLog.Debugf("[UL][Enter] ActivateUpLinkPdr node=%s defQER_ptr=%p ActivateUpLinkPdr Supi: ========= [%v]", dpNode.UPF.NodeID, defQER, smContext.Supi)
-	logger.PduSessLog.Debugf("[UL][QER] ptr=%p value=%+v ActivateUpLinkPdr Supi: ========= [%v]", defQER, defQER, smContext.Supi)
-	ueIpAddr := UEIPAddress{}
-	if dpNode.UPF.IsUpfSupportUeIpAddrAlloc() {
-		ueIpAddr.CHV4 = true
-	} else {
-		ueIpAddr.V4 = true
-		ueIpAddr.Ipv4Address = smContext.PDUAddress.Ip.To4()
-	}
+	ueIpAddr := ueIpAddressIE(smContext, dpNode.UPF)
+
 	curULTunnel := dpNode.UpLinkTunnel
 	logger.PduSessLog.Debugf("[UL][PDR] supi=%s curULTunnel: %+v", smContext.Supi, curULTunnel)
 	for name, ULPDR := range curULTunnel.PDR {
@@ -606,11 +738,20 @@ func (dpNode *DataPathNode) ActivateUpLinkPdr(smContext *SMContext, defQER *QER,
 		}
 
 		ULPDR.PDI.SourceInterface = SourceInterface{InterfaceValue: SourceInterfaceAccess}
+		// One CHOOSE ID across the tunnel's PDRs, so the UPF gives them one F-TEID (TS 29.244
+		// clause 5.5.3). The RAN is told a single uplink TEID for the PDU session, and a PDR on a
+		// TEID of its own matches no packet: without this, which rule's TEID the RAN was told
+		// followed map order, and uplink the told rule did not match was dropped. V4 because
+		// clause 8.2.3 requires V4 or V6 even with CHOOSE, and the SMF builds IPv4-only sessions:
+		// the PDN type is IPv4 and the F-TEID the UPF assigns is read back as IPv4.
 		ULPDR.PDI.LocalFTeid = &FTEID{
-			Ch: true,
+			V4:       true,
+			Ch:       true,
+			Chid:     true,
+			ChooseId: uplinkTunnelChooseId,
 		}
 		ULPDR.PDI.UEIPAddress = &ueIpAddr
-		ULPDR.PDI.NetworkInstance = util_3gpp.Dnn(smContext.Dnn)
+		ULPDR.PDI.NetworkInstance = nasType.Dnn(smContext.Dnn)
 		ULPDR.OuterHeaderRemoval = &OuterHeaderRemoval{
 			OuterHeaderRemovalDescription: OuterHeaderRemovalGtpUUdpIpv4,
 		}
@@ -637,7 +778,7 @@ func (dpNode *DataPathNode) ActivateUpLinkPdr(smContext *SMContext, defQER *QER,
 
 		if nextULDest := dpNode.Next(); nextULDest != nil {
 			nextULTunnel := nextULDest.UpLinkTunnel
-			iface := nextULTunnel.DestEndPoint.UPF.GetInterface(models.UpInterfaceType_N9, smContext.Dnn)
+			iface := nextULTunnel.DestEndPoint.UPF.GetInterface(models.UPINTERFACETYPE_N9, smContext.Dnn)
 
 			if iface == nil {
 				logger.CtxLog.Errorf(" supi=%s  UPF Interface is nil for DNN [%v]", smContext.Supi, smContext.Dnn)
@@ -665,15 +806,8 @@ func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER,
 	logger.PduSessLog.Debugf("[DL][QER] ptr=%p value=%+v ActivateUpLinkPdr Supi: ========= [%v]", defQER, defQER, smContext.Supi)
 	var iface *UPFInterfaceInfo
 	curDLTunnel := dpNode.DownLinkTunnel
-	logger.PduSessLog.Debugf("[DL][PDR] supi=%s curULTunnel: %+v", smContext.Supi, curDLTunnel)
-	// UPF provided UE ip-addr
-	ueIpAddr := UEIPAddress{}
-	if dpNode.UPF.IsUpfSupportUeIpAddrAlloc() {
-		ueIpAddr.CHV4 = true
-	} else {
-		ueIpAddr.V4 = true
-		ueIpAddr.Ipv4Address = smContext.PDUAddress.Ip.To4()
-	}
+
+	ueIpAddr := ueIpAddressIE(smContext, dpNode.UPF)
 
 	for name, DLPDR := range curDLTunnel.PDR {
 		logger.CtxLog.Debugf("[DL][PDR] supi=%s BEFORE attach name=%s PDRID=%d QERs=%d precedence=%d ptr=%p", smContext.Supi, name, DLPDR.PDRID, len(DLPDR.QER), DLPDR.Precedence, DLPDR)
@@ -721,7 +855,12 @@ func (dpNode *DataPathNode) ActivateDlLinkPdr(smContext *SMContext, defQER *QER,
 				Nocp: true,
 			}
 
-			iface = nextDLDest.UPF.GetInterface(models.UpInterfaceType_N9, smContext.Dnn)
+			if nextDLDest.UPF == nil {
+				logger.CtxLog.Errorf("nextDLDest.UPF is nil, cannot proceed with Downlink PDR setup for node: %v", nextDLDest)
+				return fmt.Errorf("nextDLDest.UPF is nil")
+			}
+
+			iface = nextDLDest.UPF.GetInterface(models.UPINTERFACETYPE_N9, smContext.Dnn)
 
 			if iface == nil {
 				logger.CtxLog.Errorf("supi=%s  ==UPF Interface is nil for DNN [%v]", smContext.Supi, smContext.Dnn)
@@ -777,6 +916,8 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(smContext *SMContext, precedence 
 	// Allocate UL/DL PDRs for the Tunnels
 	if err := dataPath.ActivateUlDlTunnel(smContext); err != nil {
 		logger.PduSessLog.Errorf("activate UL/DL tunnel error %v", err.Error())
+		dataPath.DeactivateTunnelAndPDR(smContext)
+
 		return err
 	}
 
@@ -785,15 +926,29 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(smContext *SMContext, precedence 
 		// Add flow QER
 		defQER, err := curDataPathNode.CreateSessRuleQer(smContext)
 		if err != nil {
+			logger.CtxLog.Errorf("failed to create session rule QER: %v", err)
+			// What the tunnels above allocated goes back. The caller refuses the session and never
+			// releases it, and releasing is the only thing that returns PDR, FAR and QER ids to
+			// the user plane's pools -- removing the SM context does not. A cause that repeats,
+			// which a policy supplying no session rule does, would otherwise exhaust them one
+			// refused session at a time.
+			dataPath.DeactivateTunnelAndPDR(smContext)
+
 			return err
 		}
 
 		logger.CtxLog.Debugln("calculate", curDataPathNode.UPF.PFCPAddr().String())
 
+		if curDataPathNode.UPF.IsUpfSupportUeIpAddrAlloc() && smContext.HasStaticUeIpAddr() {
+			logger.CtxLog.Infof("UPF[%s] allocates UE addresses; naming %s's static address %s in "+
+				"its rules, which the UPF's own pool must not contain",
+				curDataPathNode.UPF.PFCPAddr(), smContext.Supi, smContext.PDUAddress.Ip)
+		}
+
 		// Setup UpLink PDR
 		if curDataPathNode.UpLinkTunnel != nil {
 			if err := curDataPathNode.ActivateUpLinkPdr(smContext, defQER, precedence); err != nil {
-				logger.CtxLog.Errorf("activate UpLink PDR error %v", err.Error())
+				logger.CtxLog.Errorf("failed to activate UpLink PDR for node %v: %+v", curDataPathNode.GetNodeIP(), err)
 			}
 		}
 
@@ -804,19 +959,13 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(smContext *SMContext, precedence 
 			}
 		}
 
-		ueIpAddr := UEIPAddress{}
-		if curDataPathNode.UPF.IsUpfSupportUeIpAddrAlloc() {
-			ueIpAddr.CHV4 = true
-		} else {
-			ueIpAddr.V4 = true
-			ueIpAddr.Ipv4Address = smContext.PDUAddress.Ip.To4()
-		}
+		ueIpAddr := ueIpAddressIE(smContext, curDataPathNode.UPF)
 
 		if curDataPathNode.DownLinkTunnel != nil {
 			if curDataPathNode.DownLinkTunnel.SrcEndPoint == nil {
 				for _, DNDLPDR := range curDataPathNode.DownLinkTunnel.PDR {
 					DNDLPDR.PDI.SourceInterface = SourceInterface{InterfaceValue: SourceInterfaceCore}
-					DNDLPDR.PDI.NetworkInstance = util_3gpp.Dnn(smContext.Dnn)
+					DNDLPDR.PDI.NetworkInstance = nasType.Dnn(smContext.Dnn)
 					DNDLPDR.PDI.UEIPAddress = &ueIpAddr
 				}
 			}
@@ -824,6 +973,7 @@ func (dataPath *DataPath) ActivateTunnelAndPDR(smContext *SMContext, precedence 
 	}
 
 	dataPath.Activated = true
+	logger.CtxLog.Debugln("dataPath successfully activated")
 	return nil
 }
 
@@ -832,9 +982,51 @@ func (dataPath *DataPath) DeactivateTunnelAndPDR(smContext *SMContext) {
 
 	// Deactivate Tunnels
 	for curDataPathNode := firstDPNode; curDataPathNode != nil; curDataPathNode = curDataPathNode.Next() {
+		if curDataPathNode.UPF == nil {
+			// A data path read back from the datastore can name a UPF this process does not hold.
+			continue
+		}
 		curDataPathNode.DeactivateUpLinkTunnel(smContext)
 		curDataPathNode.DeactivateDownLinkTunnel(smContext)
 	}
 
 	dataPath.Activated = false
+}
+
+// BuildGBR turns the guaranteed rates on a QoS decision into the PFCP GBR IE, or nil when neither
+// direction carries one.
+//
+// A guarantee in one direction only is honoured rather than discarded. Requiring both silently
+// dropped the whole guarantee when an operator configured one, which is a plausible thing to want
+// and the likelier one on a satellite link, where the return path is the scarce direction. TS
+// 29.244 carries both rates in the same IE and zero in a direction means no guaranteed rate there,
+// so the unconfigured direction is left at zero rather than invented.
+//
+// Each direction is converted only when it was configured. BitRateTokbps happens to return zero
+// for an empty string, by way of the error path in its Atoi, but that is incidental rather than
+// intended and is not something to build on.
+//
+// Trimmed as it is read, so a value that is only whitespace counts as unconfigured. Left untrimmed
+// it is not the empty string, so it produced a GBR IE carrying zero in both directions -- which
+// tells the user plane there is a guaranteed rate of nothing, rather than that there is none.
+func BuildGBR(qosData *models.QosData) *GBR {
+	var gbrul, gbrdl string
+	if qosData.HasGbrUl() {
+		gbrul = strings.TrimSpace(qosData.GetGbrUl())
+	}
+	if qosData.HasGbrDl() {
+		gbrdl = strings.TrimSpace(qosData.GetGbrDl())
+	}
+	if gbrul == "" && gbrdl == "" {
+		return nil
+	}
+
+	gbr := &GBR{}
+	if gbrul != "" {
+		gbr.ULGBR = util.BitRateTokbps(util.NormalizeBitRate(gbrul))
+	}
+	if gbrdl != "" {
+		gbr.DLGBR = util.BitRateTokbps(util.NormalizeBitRate(gbrdl))
+	}
+	return gbr
 }

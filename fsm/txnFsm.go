@@ -10,17 +10,19 @@ import (
 	"net/http"
 
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/openapi/v2/utils"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/msgtypes/svcmsgtypes"
 	"github.com/omec-project/smf/producer"
+	"github.com/omec-project/smf/smferrors"
 	"github.com/omec-project/smf/transaction"
 	"github.com/omec-project/util/httpwrapper"
 )
 
 func (SmfTxnFsm) TxnInit(txn *transaction.Transaction) (transaction.TxnEvent, error) {
-	txn.TxnFsmLog.Debugf("handle event[%v] ", transaction.TxnEventInit.String())
+	txn.TxnFsmLog.Debugf("handle event[%v]", transaction.TxnEventInit.String())
 	return transaction.TxnEventDecode, nil
 }
 
@@ -32,29 +34,34 @@ func (SmfTxnFsm) TxnLoadCtxt(txn *transaction.Transaction) (transaction.TxnEvent
 	switch txn.MsgType {
 	case svcmsgtypes.CreateSmContext:
 		req := txn.Req.(models.PostSmContextsRequest)
-		createData := req.JsonData
-		if smCtxtRef, err := smf_context.ResolveRef(createData.Supi, createData.PduSessionId); err == nil {
+		createData, _ := req.GetJsonDataOk()
+		if smCtxtRef, err := smf_context.ResolveRef(createData.GetSupi(), createData.GetPduSessionId()); err == nil {
 			// Previous context exist
 			err := producer.HandlePduSessionContextReplacement(smCtxtRef)
 			if err != nil {
-				txn.TxnFsmLog.Errorf("handle event[%v], next-event[%v], error[%v] ",
+				txn.TxnFsmLog.Errorf("handle event[%v], next-event[%v], error[%v]",
 					transaction.TxnEventLoadCtxt.String(), transaction.TxnEventFailure.String(), err)
 			}
+		} else if factory.SmfConfig.Configuration.EnableDbStore {
+			// After a restart the previous session may be in the datastore only.
+			smf_context.ReleaseStoredSessions(createData.GetSupi(), createData.GetPduSessionId())
 		}
 		// Create fresh context
-		txn.Ctxt = smf_context.NewSMContext(createData.Supi, createData.PduSessionId)
-		CtxtKey, err := smf_context.ResolveRef(createData.Supi, createData.PduSessionId)
+		txn.Ctxt = smf_context.NewSMContext(createData.GetSupi(), createData.GetPduSessionId())
+		CtxtKey, err := smf_context.ResolveRef(createData.GetSupi(), createData.GetPduSessionId())
 		if err != nil {
-			txn.TxnFsmLog.Errorf("handle event[%v], next-event[%v], error[%v] ",
+			txn.TxnFsmLog.Errorf("handle event[%v], next-event[%v], error[%v]",
 				transaction.TxnEventLoadCtxt.String(), transaction.TxnEventFailure.String(), err)
 		}
 		txn.CtxtKey = CtxtKey
 	case svcmsgtypes.UpdateSmContext:
 		fallthrough
-	case svcmsgtypes.ReleaseSmContext:
-		fallthrough
 	case svcmsgtypes.SmPolicyUpdateNotification:
 		txn.Ctxt = smf_context.GetSMContext(txn.CtxtKey)
+	case svcmsgtypes.ReleaseSmContext:
+		// A release names the session its sender holds, and is honoured even for a stored session a
+		// later one has superseded; refusing it would leave the sender holding a session nothing serves.
+		txn.Ctxt = smf_context.GetSMContextForRelease(txn.CtxtKey)
 
 	case svcmsgtypes.PfcpSessCreate:
 		fallthrough
@@ -65,8 +72,10 @@ func (SmfTxnFsm) TxnLoadCtxt(txn *transaction.Transaction) (transaction.TxnEvent
 		// Pre-loaded- No action
 	case svcmsgtypes.N1N2MessageTransferFailureNotification:
 		txn.Ctxt = smf_context.GetSMContext(txn.CtxtKey)
+	case svcmsgtypes.SessionTask:
+		// Pre-loaded- No action
 	default:
-		txn.TxnFsmLog.Errorf("handle event[%v], next-event[%v], unknown msgtype [%v] ",
+		txn.TxnFsmLog.Errorf("handle event[%v], next-event[%v], unknown msgtype [%v]",
 			transaction.TxnEventLoadCtxt.String(), transaction.TxnEventFailure.String(), txn.MsgType)
 		return transaction.TxnEventFailure, fmt.Errorf("invalid Msg to load Txn")
 	}
@@ -91,11 +100,14 @@ func (SmfTxnFsm) TxnCtxtPost(txn *transaction.Transaction) (transaction.TxnEvent
 		smContext.TxnBus = smContext.TxnBus.AddTxn(txn)
 
 		// Txn has been posted and shall be scheduled later
-		txn.TxnFsmLog.Debugf("event[%v], next-event[%v], txn queued ", transaction.TxnEventCtxtPost.String(), transaction.TxnEventExit.String())
+		txn.TxnFsmLog.Debugf("event[%v], next-event[%v], txn queued", transaction.TxnEventCtxtPost.String(), transaction.TxnEventExit.String())
 		return transaction.TxnEventQueue, nil
 	}
 
-	// No other Txn running, lets proceed with current Txn
+	// No other Txn running, lets proceed with current Txn. It takes the slot here, in the same hold of
+	// the lock as the check: taken only in TxnCtxtRun, two transactions arriving together could both
+	// find it free and run at once.
+	smContext.ActiveTxn = txn
 
 	return transaction.TxnEventRun, nil
 }
@@ -108,7 +120,7 @@ func (SmfTxnFsm) TxnCtxtRun(txn *transaction.Transaction) (transaction.TxnEvent,
 	smContext.SMTxnBusLock.Lock()
 	defer smContext.SMTxnBusLock.Unlock()
 
-	if smContext.ActiveTxn != nil {
+	if smContext.ActiveTxn != nil && smContext.ActiveTxn != txn {
 		logger.TxnFsmLog.Errorf("active transaction [%v] not completed", smContext.ActiveTxn)
 	}
 
@@ -124,15 +136,30 @@ func (SmfTxnFsm) TxnProcess(txn *transaction.Transaction) (transaction.TxnEvent,
 		return transaction.TxnEventFailure, fmt.Errorf("TxnProcess, invalid SM Ctxt")
 	}
 
+	// A revert can run outside this queue -- the NAS and NGAP handlers restore the user plane on a
+	// goroutine of their own -- and waits on the session's one PFCP response channel like every
+	// exchange a transaction makes, which carries no correlation: two exchanges in flight at once can
+	// each take the other's answer. So nothing queued for the session starts until an owed revert has
+	// finished. T3591's expiry, the realignment's correction and a held policy decision run as tasks
+	// in this queue, and wait here like any other. Waited on here,
+	// before the handler takes SMLock, because the revert needs SMLock to build and this holds
+	// nothing; a transaction already running when the revert became owed holds SMLock, so the
+	// revert's build waits for it instead.
+	smContext.WaitForOwedRevert()
+
+	// Work the SMF queued for the session itself: it runs here, in the session's slot, and needs no
+	// state machine -- what it does is decided by the session as it finds it.
+	if txn.MsgType == svcmsgtypes.SessionTask {
+		txn.Req.(func())()
+		return transaction.TxnEventSuccess, nil
+	}
+
 	var event SmEvent
 
 	if factory.SmfConfig.Configuration.EnableDbStore {
 		smContext.SMLock.Lock()
 		smContextPool := smf_context.GetSmContextPool()
-		val, ok := smContextPool.Load(smContext.Ref)
-		if ok {
-			txn.TxnFsmLog.Infoln("db - smContext in smContextPool", val)
-		} else {
+		if _, ok := smContextPool.Load(smContext.Ref); !ok {
 			smf_context.StoreSmContextPool(smContext)
 		}
 		smContext.SMLock.Unlock()
@@ -192,6 +219,13 @@ func (SmfTxnFsm) TxnSuccess(txn *transaction.Transaction) (transaction.TxnEvent,
 	return transaction.TxnEventSave, nil
 }
 
+// hasSMContext reports whether the transaction found its SM context. A lookup that finds none
+// leaves a nil *SMContext in txn.Ctxt, which as an interface value is not nil.
+func hasSMContext(txn *transaction.Transaction) bool {
+	smContext, _ := txn.Ctxt.(*smf_context.SMContext)
+	return smContext != nil
+}
+
 func (SmfTxnFsm) TxnFailure(txn *transaction.Transaction) (transaction.TxnEvent, error) {
 	// Put Failure Rsp
 	switch txn.MsgType {
@@ -212,43 +246,57 @@ func (SmfTxnFsm) TxnFailure(txn *transaction.Transaction) (transaction.TxnEvent,
 		}
 
 	case svcmsgtypes.UpdateSmContext:
-		if txn.Ctxt == nil {
+		if !hasSMContext(txn) {
 			logger.PduSessLog.Warnf("PDUSessionSMContextUpdate, SMContext[%s] is not found", txn.CtxtKey)
 
+			jsonData := models.NewSmContextUpdateError(smferrors.SMContextNotFound)
+			jsonData.SetUpCnxState(models.UPCNXSTATE_DEACTIVATED)
+			errBody := models.NewUpdateSmContext400Response()
+			errBody.SetJsonData(*jsonData)
 			httpResponse := &httpwrapper.Response{
 				Header: nil,
 				Status: http.StatusNotFound,
-				Body: models.UpdateSmContextErrorResponse{
-					JsonData: &models.SmContextUpdateError{
-						UpCnxState: models.UpCnxState_DEACTIVATED,
-						Error: &models.ProblemDetails{
-							Type:   "Resource Not Found",
-							Title:  "SMContext Ref is not found",
-							Status: http.StatusNotFound,
-						},
-					},
-				},
+				Body:   errBody,
 			}
 			txn.Rsp = httpResponse
 		}
 
 	case svcmsgtypes.ReleaseSmContext:
-		if txn.Ctxt == nil {
+		if !hasSMContext(txn) {
 			logger.PduSessLog.Warnf("PDUSessionSMContextRelease [%s] is not found", txn.CtxtKey)
 
+			problemDetails := models.NewProblemDetails()
+			problemDetails.SetType("Resource Not Found")
+			problemDetails.SetTitle("SMContext Ref is not found")
+			problemDetails.SetStatus(int32(http.StatusNotFound))
+			problemDetails.SetCause(utils.CauseContextNotFound)
 			// 4xx/5xx Error not defined in spec 29502 for Release SM ctxt error
 			// Send Not Found
 			httpResponse := &httpwrapper.Response{
 				Header: nil,
 				Status: http.StatusNotFound,
-
-				Body: &models.ProblemDetails{
-					Type:   "Resource Not Found",
-					Title:  "SMContext Ref is not found",
-					Status: http.StatusNotFound,
-				},
+				Body:   problemDetails,
 			}
 			txn.Rsp = httpResponse
+		}
+
+	case svcmsgtypes.SmPolicyUpdateNotification:
+		// Without a response the notification is answered 500, which the PCF reads as a fault of the
+		// SMF's rather than of the session: TS 29.500 clause 5.2.7.2, "If the specified target
+		// resource does not exist, the NF shall reject the HTTP method with the HTTP status code
+		// "404 Not Found"."
+		if !hasSMContext(txn) {
+			logger.PduSessLog.Warnf("SMPolicyUpdateNotification, SMContext[%s] is not found", txn.CtxtKey)
+
+			problemDetails := models.NewProblemDetails()
+			problemDetails.SetType("Resource Not Found")
+			problemDetails.SetTitle("SMContext Ref is not found")
+			problemDetails.SetStatus(int32(http.StatusNotFound))
+			txn.Rsp = &httpwrapper.Response{
+				Header: nil,
+				Status: http.StatusNotFound,
+				Body:   problemDetails,
+			}
 		}
 	}
 	txn.Status <- false
@@ -261,12 +309,13 @@ func (SmfTxnFsm) TxnAbort(txn *transaction.Transaction) (transaction.TxnEvent, e
 
 func (SmfTxnFsm) TxnSave(txn *transaction.Transaction) (transaction.TxnEvent, error) {
 	if factory.SmfConfig.Configuration.EnableDbStore {
-		// clear sm context in memory for test
-		// smf_context.ClearSMContextInMem(txn.Ctxt.(*smf_context.SMContext).Ref)
-		sc := txn.Ctxt.(*smf_context.SMContext)
-		if smf_context.IsSMContextActive(sc.Ref) {
-			smf_context.StoreSmContextInDB(sc)
-		}
+		smContext := txn.Ctxt.(*smf_context.SMContext)
+		// Serialize while locked, write to MongoDB asynchronously. AsyncStoreSmContextInDB
+		// itself skips the write under lock if RemoveSMContext has released this context, so
+		// the check and the enqueue can't race with RemoveSMContext's own locked delete.
+		// txn.Status was already sent in TxnSuccess, so the HTTP response has already
+		// been returned; the DB write does not need to be on the critical path.
+		smf_context.AsyncStoreSmContextInDB(smContext)
 	}
 	return transaction.TxnEventEnd, nil
 }
@@ -298,6 +347,9 @@ func (SmfTxnFsm) TxnEnd(txn *transaction.Transaction) (transaction.TxnEvent, err
 	// Active Txn is over, now Pull out head Txn and Run it
 	if len(smContext.TxnBus) > 0 {
 		nextTxn, smContext.TxnBus = smContext.TxnBus.PopTxn()
+		// The slot passes straight to it. Left free until it reaches TxnCtxtRun, a transaction
+		// arriving meanwhile would find it free and run alongside it.
+		smContext.ActiveTxn = nextTxn
 		txn.NextTxn = nextTxn
 		return transaction.TxnEventRun, nil
 	}

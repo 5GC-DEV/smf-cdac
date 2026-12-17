@@ -12,6 +12,7 @@ import (
 	"net"
 
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/smf/consumer"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/metrics"
@@ -19,10 +20,14 @@ import (
 	pfcp_message "github.com/omec-project/smf/pfcp/message"
 	"github.com/omec-project/smf/pfcp/udp"
 	"github.com/omec-project/smf/producer"
+	"github.com/omec-project/smf/util"
 	mi "github.com/omec-project/util/metricinfo"
 	"github.com/wmnsk/go-pfcp/ie"
 	"github.com/wmnsk/go-pfcp/message"
 )
+
+// missingMandatoryIE is the metric reason for a message that lacks an IE its type requires.
+const missingMandatoryIE = "missing_mandatory_ie"
 
 func FindUEIPAddress(createdPDRIEs []*ie.IE) net.IP {
 	for _, createdPDRIE := range createdPDRIEs {
@@ -86,19 +91,33 @@ func HandlePfcpHeartbeatResponse(msg *udp.Message) {
 	upf.UpfLock.Lock()
 	defer upf.UpfLock.Unlock()
 
+	// The decoder does not enforce mandatory IEs, so an absent one is a nil pointer, and the IE
+	// accessors read the pointer's Type before anything else.
+	if rsp.RecoveryTimeStamp == nil {
+		logger.PfcpLog.Errorln("PFCP Heartbeat Response missing RecoveryTimeStamp")
+		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", missingMandatoryIE)
+		return
+	}
 	rspRecoveryTimeStamp, err := rsp.RecoveryTimeStamp.RecoveryTimeStamp()
 	if err != nil {
 		logger.PfcpLog.Errorf("failed to parse RecoveryTimeStamp: %+v", err)
 		return
 	}
 
-	if rspRecoveryTimeStamp != upf.RecoveryTimeStamp.RecoveryTimeStamp {
+	if upf.RecoveryTimeStamp.RecoveryTimeStamp.IsZero() {
+		upf.RecoveryTimeStamp = smf_context.RecoveryTimeStamp{
+			RecoveryTimeStamp: rspRecoveryTimeStamp,
+		}
+	} else if upf.HasRestarted(rspRecoveryTimeStamp) {
 		// change UPF state to not associated so that
 		// PFCP Association can be initiated again
 		upf.UPFStatus = smf_context.NotAssociated
 		logger.PfcpLog.Warnf("PFCP Heartbeat Response, upf [%v] recovery timestamp changed, previous [%v], new [%v] ", upf.NodeID, upf.RecoveryTimeStamp, *rsp.RecoveryTimeStamp)
 
-		// TODO: Session cleanup required and updated to AMF/PCF
+		if smf_context.OnRestart != nil {
+			smf_context.OnRestart(upf.NodeID, rspRecoveryTimeStamp)
+		}
+
 		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", "RecoveryTimeStamp_mismatch")
 	}
 
@@ -155,6 +174,11 @@ func HandlePfcpAssociationSetupRequest(msg *udp.Message) {
 
 	nodeID := smf_context.NewNodeID(nodeIDStr)
 
+	if req.RecoveryTimeStamp == nil {
+		logger.PfcpLog.Errorf("PFCP Association Setup Request from NodeID[%s] missing RecoveryTimeStamp", nodeIDStr)
+		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, req.MessageTypeName(), "In", "Failure", missingMandatoryIE)
+		return
+	}
 	recoveryTimestamp, err := req.RecoveryTimeStamp.RecoveryTimeStamp()
 	if err != nil {
 		logger.PfcpLog.Errorf("failed to parse RecoveryTimeStamp: %+v", err)
@@ -170,9 +194,26 @@ func HandlePfcpAssociationSetupRequest(msg *udp.Message) {
 	upf.UpfLock.Lock()
 	defer upf.UpfLock.Unlock()
 
+	// A UPF that restarted announces itself with this message, carrying a recovery timestamp
+	// it did not have before. That is the path a crash takes, because the node is back before
+	// its absence has been noticed. Compare before the overwrite below: afterwards the
+	// evidence of the restart is gone, and what replaces it is the state that hides it — a
+	// current timestamp, a healthy-looking association, and sessions reported as active that
+	// the UPF knows nothing about.
+	if upf.HasRestarted(recoveryTimestamp) {
+		logger.PfcpLog.Warnf("PFCP Association Setup Request, upf [%v] recovery timestamp changed, previous [%v], new [%v]",
+			upf.NodeID, upf.RecoveryTimeStamp.RecoveryTimeStamp, recoveryTimestamp)
+		if smf_context.OnRestart != nil {
+			smf_context.OnRestart(upf.NodeID, recoveryTimestamp)
+		}
+	}
+
 	upf.RecoveryTimeStamp = smf_context.RecoveryTimeStamp{
 		RecoveryTimeStamp: recoveryTimestamp,
 	}
+	// Retention is asked for in a request this element sends, so an association the node set up
+	// carries no answer to it.
+	upf.SessionsRetained = false
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
 
 	// Response with PFCP Association Setup Response
@@ -190,10 +231,17 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 	}
 	logger.PfcpLog.Infoln("handle PFCP Association Setup Response")
 
+	// The pending entry is consumed on arrival, not only on the accepted path below: the UDP layer
+	// has already completed the request's transaction on this response, so nothing else would ever
+	// remove it, and a rejection or a malformed answer would leave one entry behind per attempt.
+	seq := rsp.Sequence()
+	nodeID := pfcp_message.FetchPfcpTxn(seq)
+
 	nodeIDIE := rsp.NodeID
+	logger.PfcpLog.Debugf("handle PFCP Association Setup Response with NodeID[%+v]", nodeIDIE)
 
 	if nodeIDIE == nil {
-		logger.PfcpLog.Errorln("pfcp association needs NodeID")
+		logger.PfcpLog.Errorln("pfcp association setup response has no NodeID")
 		return
 	}
 
@@ -203,18 +251,18 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 		return
 	}
 
+	if rsp.Cause == nil {
+		logger.PfcpLog.Errorln("PFCP Association Setup Response missing Cause")
+		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", missingMandatoryIE)
+		return
+	}
 	causeValue, err := rsp.Cause.Cause()
 	if err != nil {
 		logger.PfcpLog.Errorf("failed to parse Cause IE: %+v", err)
 		return
 	}
+	logger.PfcpLog.Debugf("handle PFCP Association Setup Response with Cause[%v]", causeValue)
 	if causeValue == ie.CauseRequestAccepted {
-		logger.PfcpLog.Infof("handle PFCP Association Setup Response with NodeID[%s]", nodeIDStr)
-
-		// Get NodeId from Seq:NodeId Map
-		seq := rsp.Sequence()
-		nodeID := pfcp_message.FetchPfcpTxn(seq)
-
 		if nodeID == nil {
 			logger.PfcpLog.Errorf("no pending pfcp Assoc req for sequence no: %v", seq)
 			metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", "invalid_seqno")
@@ -222,30 +270,54 @@ func HandlePfcpAssociationSetupResponse(msg *udp.Message) {
 		}
 
 		upf := smf_context.RetrieveUPFNodeByNodeID(*nodeID)
+		logger.PfcpLog.Debugf("handle PFCP Association Setup Response with UPF[%+v]", upf)
 		if upf == nil {
-			logger.PfcpLog.Errorf("can not find UPF[%s]", nodeID.ResolveNodeIdToIp().String())
+			logger.PfcpLog.Errorf("cannot find UPF[%s]", nodeID.ResolveNodeIdToIp().String())
 			return
 		}
 
 		upf.UpfLock.Lock()
 		defer upf.UpfLock.Unlock()
+
+		// Checked before the node is marked associated: an acceptance without the node's recovery
+		// timestamp is not one this SMF can act on.
+		if rsp.RecoveryTimeStamp == nil {
+			logger.PfcpLog.Errorln("PFCP Association Setup Response missing RecoveryTimeStamp")
+			metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, rsp.MessageTypeName(), "In", "Failure", missingMandatoryIE)
+			return
+		}
+
 		upf.UPFStatus = smf_context.AssociatedSetUpSuccess
+		upf.SessionsRetained = rsp.PFCPASRspFlags != nil && rsp.PFCPASRspFlags.HasPSREI()
+		logger.PfcpLog.Infof("upf status updated to %v for NodeID[%s]", upf.UPFStatus, nodeIDStr)
+
 		recoveryTimestamp, err := rsp.RecoveryTimeStamp.RecoveryTimeStamp()
 		if err != nil {
 			logger.PfcpLog.Errorf("failed to parse RecoveryTimeStamp: %+v", err)
 			return
 		}
+		// The other half of re-association: ProbeInactiveUpfs initiated this one for a UPF it
+		// had marked NotAssociated, and the response is where a restart becomes visible on
+		// that path. Compared before the overwrite, for the reason given in the request
+		// handler above.
+		if upf.HasRestarted(recoveryTimestamp) {
+			logger.PfcpLog.Warnf("PFCP Association Setup Response, upf [%v] recovery timestamp changed, previous [%v], new [%v]",
+				upf.NodeID, upf.RecoveryTimeStamp.RecoveryTimeStamp, recoveryTimestamp)
+			if smf_context.OnRestart != nil {
+				smf_context.OnRestart(upf.NodeID, recoveryTimestamp)
+			}
+		}
+
 		upf.RecoveryTimeStamp = smf_context.RecoveryTimeStamp{
 			RecoveryTimeStamp: recoveryTimestamp,
 		}
-		upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
+		upf.NHeartBeat = 0
 
 		// Update UPF status directly in the SMF Prometheus metrics.
 		metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), true)
 
-		// Supported Features of UPF
 		if rsp.UPFunctionFeatures != nil {
-			UPFunctionFeatures, err := ies.UnmarshallUserPlaneFunctionFeatures(rsp.UPFunctionFeatures.Payload)
+			UPFunctionFeatures, err := ies.UnmarshalUserPlaneFunctionFeatures(rsp.UPFunctionFeatures.Payload)
 			if err != nil {
 				logger.PfcpLog.Warnf("failed to get UPFunctionFeatures: %+v", err)
 				return
@@ -292,7 +364,7 @@ func HandlePfcpAssociationReleaseRequest(msg *udp.Message) {
 		return
 	}
 	smf_context.RemoveUPFNodeByNodeID(*nodeID)
-	err = pfcp_message.SendPfcpAssociationReleaseResponse(*nodeID, ie.CauseRequestAccepted, upf.Port)
+	err = pfcp_message.SendPfcpAssociationReleaseResponse(*nodeID, ie.CauseRequestAccepted, upf.PFCPPort())
 	if err != nil {
 		logger.PfcpLog.Errorf("failed to send PFCP Association Release Response: %+v", err)
 	}
@@ -350,6 +422,38 @@ func HandlePfcpSessionSetDeletionResponse(msg *udp.Message) {
 	logger.PfcpLog.Warnln("PFCP Session Set Deletion Response handling is not implemented")
 }
 
+// failPendingEstablishment folds an unusable establishment response (missing/garbled Cause, missing
+// or unparsable NodeID, a broken tunnel, etc.) from the UPF at upfKey into the create's PendingUPF
+// batch as that UPF's failed verdict, and emits the aggregate verdict if it drains the batch. Every
+// early return in HandlePfcpSessionEstablishmentResponse past the point FetchPfcpTxn consumes the
+// transaction must call this: the UPF is already in the batch SendPFCPRules built, so returning
+// without it leaves an entry no later response or timeout can clear, and the create FSM's blocking
+// receive on SBIPFCPCommunicationChan never completes.
+//
+// upfKey is the stable PFCPContext key for this response's session (GetPFCPContextKeyByLocalSEID),
+// not a re-resolution of the NodeID: PendingUPF records that key, and an FQDN whose address the DNS
+// refresh moved while the request was in flight would make a re-resolved key miss the batch. An empty
+// key (no PFCPContext entry, e.g. the branch was already torn down) is nothing to drain.
+//
+// It gates on SmStatePfcpCreatePending because smContext.PendingUPF is shared with the awaited
+// modification and the release flows: a stale establishment response arriving outside a create must
+// not delete an entry those operations own. Within a create, AggregateEstablishmentResponse's own
+// tracked guard makes a response from a UPF outside the batch (a restoration or PSA/ULCL branch
+// establishment) a no-op.
+func failPendingEstablishment(smContext *smf_context.SMContext, upfKey string) {
+	if upfKey == "" || smContext.SMContextState != smf_context.SmStatePfcpCreatePending {
+		return
+	}
+	tracked, signal, verdict := smContext.AggregateEstablishmentResponse(upfKey, false)
+	if tracked && signal {
+		select {
+		case smContext.SBIPFCPCommunicationChan <- verdict:
+		default:
+			smContext.SubPfcpLog.Warnf("an establishment verdict is already waiting; not queueing %v", verdict)
+		}
+	}
+}
+
 func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 	rsp, ok := msg.PfcpMessage.(*message.SessionEstablishmentResponse)
 	if !ok {
@@ -374,6 +478,18 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
+	upfKey, _ := smContext.GetPFCPContextKeyByLocalSEID(SEID)
+
+	// If Tunnel is nil (e.g. a stale Establishment Response arrives after
+	// releaseTunnel nilled it), discard the response. Consume any pending
+	// txn entry on this path too so it can't be leaked if reached without
+	// having been deleted by the original response processing.
+	if smContext.Tunnel == nil {
+		pfcp_message.FetchPfcpTxn(rsp.Sequence())
+		smContext.SubPfcpLog.Errorln("HandlePfcpSessionEstablishmentResponse: Tunnel is nil, ignoring response")
+		return
+	}
+
 	// Get NodeId from Seq:NodeId Map
 	seq := rsp.Sequence()
 	nodeID := pfcp_message.FetchPfcpTxn(seq)
@@ -382,31 +498,67 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 		return
 	}
 
-	if rsp.UPFSEID != nil {
-		// NodeIDtoIP := rsp.NodeID.ResolveNodeIdToIp().String()
-		NodeIDtoIP := nodeID.ResolveNodeIdToIp().String()
-		pfcpSessionCtx := smContext.PFCPContext[NodeIDtoIP]
-		rspUPFseid, err := rsp.UPFSEID.FSEID()
-		if err != nil {
-			logger.PfcpLog.Errorf("failed to parse FSEID IE: %+v", err)
+	if rsp.Cause == nil {
+		logger.PfcpLog.Errorln("PFCP Session Establishment Response missing Cause")
+		failPendingEstablishment(smContext, upfKey)
+		return
+	}
+	causeValue, causeErr := rsp.Cause.Cause()
+	if causeErr != nil {
+		logger.PfcpLog.Errorf("failed to parse Cause IE: %+v", causeErr)
+		failPendingEstablishment(smContext, upfKey)
+		return
+	}
+
+	var rspUPFseid *ie.FSEIDFields
+	if causeValue == ie.CauseRequestAccepted && rsp.UPFSEID != nil {
+		var fseidErr error
+		if rspUPFseid, fseidErr = rsp.UPFSEID.FSEID(); fseidErr != nil {
+			logger.PfcpLog.Errorf("failed to parse FSEID IE: %+v", fseidErr)
+			rspUPFseid = nil
+		}
+	}
+	accepted := causeValue == ie.CauseRequestAccepted
+
+	if accepted {
+		pfcpSessionCtx := smContext.PFCPContext[upfKey]
+		if pfcpSessionCtx == nil {
+			logger.PfcpLog.Warnf("PFCP Session Establishment accepted for UPF[%s] but its PFCP context is gone (branch aborted or session released); dropping", nodeID.ResolveNodeIdToIp().String())
+			failPendingEstablishment(smContext, upfKey)
 			return
 		}
-		pfcpSessionCtx.RemoteSEID = rspUPFseid.SEID
-		smContext.SubPfcpLog.Infof("in HandlePfcpSessionEstablishmentResponse rsp.UPFSEID.Seid [%v] ", rspUPFseid.SEID)
+		if rspUPFseid != nil {
+			pfcpSessionCtx.RemoteSEID = rspUPFseid.SEID
+			smContext.SubPfcpLog.Infof("in HandlePfcpSessionEstablishmentResponse rsp.UPFSEID.Seid [%v] ", rspUPFseid.SEID)
+		}
+		// Which incarnation of the node acknowledged it, so a restoration after a restart can tell a
+		// session the restarted node lost from one it already holds. See AcknowledgedAtRecovery.
+		if upf := smf_context.RetrieveUPFNodeByNodeID(*nodeID); upf != nil {
+			pfcpSessionCtx.AcknowledgedAtRecovery = upf.HeldRecovery()
+		}
 	}
 
 	// Get N3 interface UPF
 	defaultPath := smContext.Tunnel.DataPathPool.GetDefaultPath()
 	if defaultPath == nil {
 		logger.PfcpLog.Errorln("failed to get default path")
+		failPendingEstablishment(smContext, upfKey)
 		return
 	}
 	ANUPF := smContext.Tunnel.DataPathPool.GetDefaultPath().FirstDPNode
 
-	if rsp.CreatedPDR != nil {
+	if accepted && rsp.CreatedPDR != nil {
 		ueIPAddress := FindUEIPAddress(rsp.CreatedPDR)
 		if ueIPAddress != nil {
 			smContext.SubPfcpLog.Infof("upf provided ue ip address [%v]", ueIPAddress)
+
+			// Before the release, not after. Releasing first puts the old address back in
+			// the pool, and another session can take it while this report is in flight --
+			// leaving the PCF holding that address as this session's binding key at the
+			// moment it becomes another subscriber's, which is the collision this reports
+			// to prevent.
+			consumer.ReportUeIpChange(smContext, ueIPAddress)
+
 			// Release previous locally allocated UE IP-Addr
 			err := smContext.ReleaseUeIpAddr()
 			if err != nil {
@@ -422,18 +574,32 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 		fteid, err := FindFTEID(rsp.CreatedPDR)
 		if err != nil {
 			logger.PfcpLog.Errorf("failed to parse TEID IE: %+v", err)
+			failPendingEstablishment(smContext, upfKey)
 			return
 		}
 		logger.PfcpLog.Infof("created PDR FTEID: %+v", fteid)
-		ANUPF.UpLinkTunnel.TEID = fteid.TEID
+		if err = ies.CheckOneFTEID(rsp.CreatedPDR); err != nil {
+			smContext.SubPfcpLog.Errorf("UPF[%s]: %v; the RAN is told TEID %#x",
+				nodeID.ResolveNodeIdToIp().String(), err, fteid.TEID)
+		}
+
+		// Applied to the node each F-TEID belongs to, not to ANUPF: a response can come from any UPF
+		// on any of the session's data paths. See DataPathPool.FindNode and ies.ApplyCreatedFTEIDs.
+		advertised, err := ies.ApplyCreatedFTEIDs(smContext.Tunnel.DataPathPool, *nodeID, ies.CreatedFTEIDs(rsp.CreatedPDR))
+		if err != nil {
+			logger.PfcpLog.Errorf("%v", err)
+			failPendingEstablishment(smContext, upfKey)
+			return
+		}
 		upf := smf_context.RetrieveUPFNodeByNodeID(*nodeID)
 		if upf == nil {
 			logger.PfcpLog.Errorf("can't find UPF[%s]", nodeID.ResolveNodeIdToIp().String())
+			failPendingEstablishment(smContext, upfKey)
 			return
 		}
 		logger.PfcpLog.Debugf("Locking and updating UPF N3 interface for supi %s", smContext.Supi)
 		n3Interface := smf_context.UPFInterfaceInfo{}
-		n3Interface.IPv4EndPointAddresses = append(n3Interface.IPv4EndPointAddresses, fteid.IPv4Address)
+		n3Interface.IPv4EndPointAddresses = append(n3Interface.IPv4EndPointAddresses, advertised.IPv4Address)
 		upf.UpfLock.Lock()
 		upf.N3Interfaces = make([]smf_context.UPFInterfaceInfo, 0)
 		upf.N3Interfaces = append(upf.N3Interfaces, n3Interface)
@@ -442,39 +608,51 @@ func HandlePfcpSessionEstablishmentResponse(msg *udp.Message) {
 
 	if rsp.NodeID == nil {
 		logger.PfcpLog.Errorln("PFCP Session Establishment Response missing NodeID")
+		failPendingEstablishment(smContext, upfKey)
 		return
 	}
 	rspNodeIDStr, err := rsp.NodeID.NodeID()
 	if err != nil {
 		logger.PfcpLog.Errorf("failed to parse NodeID IE: %+v", err)
+		failPendingEstablishment(smContext, upfKey)
 		return
 	}
 	rspNodeID := smf_context.NewNodeID(rspNodeIDStr)
 
 	if ANUPF.UPF == nil {
 		logger.PfcpLog.Errorln("failed to get UPF from default path")
+		failPendingEstablishment(smContext, upfKey)
 		return
 	}
 
-	if ANUPF.UPF.NodeID.ResolveNodeIdToIp().Equal(nodeID.ResolveNodeIdToIp()) {
-		// UPF Accept
-		if rsp.Cause == nil {
-			logger.PfcpLog.Errorln("PFCP Session Establishment Response missing Cause")
-			return
+	// Gated on the state, like the modification and release handlers below. Restoration issues
+	// an establishment without waiting on this channel, so an unconditional send here would leave
+	// a stale value for whichever unrelated modification or release next waits on it.
+	awaited := smContext.SMContextState == smf_context.SmStatePfcpCreatePending
+
+	if !accepted {
+		smContext.SubPfcpLog.Errorf("PFCP Session Establishment rejected with cause [%v]", causeValue)
+		if causeValue == ie.CauseNoEstablishedPFCPAssociation {
+			SetUpfInactive(*rspNodeID, msg.PfcpMessage.MessageTypeName())
 		}
-		causeValue, err := rsp.Cause.Cause()
-		if err != nil {
-			logger.PfcpLog.Errorf("failed to parse Cause IE: %+v", err)
-			return
-		}
-		if causeValue == ie.CauseRequestAccepted {
-			smContext.SBIPFCPCommunicationChan <- smf_context.SessionEstablishSuccess
-			smContext.SubPfcpLog.Infoln("PFCP Session Establishment accepted")
-		} else {
-			smContext.SBIPFCPCommunicationChan <- smf_context.SessionEstablishFailed
-			smContext.SubPfcpLog.Errorf("PFCP Session Establishment rejected with cause [%v]", causeValue)
-			if causeValue == ie.CauseNoEstablishedPFCPAssociation {
-				SetUpfInactive(*rspNodeID, msg.PfcpMessage.MessageTypeName())
+	} else {
+		smContext.SubPfcpLog.Infoln("PFCP Session Establishment accepted")
+	}
+
+	if awaited {
+		tracked, signal, verdict := smContext.AggregateEstablishmentResponse(upfKey, accepted)
+		if !tracked {
+			smContext.SubPfcpLog.Warnf("PFCP Session Establishment Response from UPF[%s] was not pending; not counted toward the establishment verdict", nodeID.ResolveNodeIdToIp().String())
+		} else if signal {
+			// Not a blocking send, and made outside PendingUPFLock. In adapter mode the response is
+			// dispatched inline, on the goroutine that reads the channel afterwards -- so a blocking
+			// write here would park the sender behind its own reader. The first verdict stands and a
+			// later, stale one (e.g. a response this call was not actually waiting for) is dropped
+			// rather than queued behind it.
+			select {
+			case smContext.SBIPFCPCommunicationChan <- verdict:
+			default:
+				smContext.SubPfcpLog.Warnf("an establishment verdict is already waiting; not queueing %v", verdict)
 			}
 		}
 	}
@@ -508,6 +686,10 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 		}
 	}
 	smContext := smf_context.GetSMContextBySEID(SEID)
+	if smContext == nil {
+		logger.PfcpLog.Warnf("PFCP Session Modification Response found SM context nil for SEID[%d], response discarded", SEID)
+		return
+	}
 
 	logger.PfcpLog.Infoln("in HandlePfcpSessionModificationResponse")
 
@@ -533,13 +715,17 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 
 	if causeValue == ie.CauseRequestAccepted {
 		smContext.SubPduSessLog.Infoln("PFCP Modification Response Accept")
-		if smContext.SMContextState == smf_context.SmStatePfcpModify {
-			upfNodeID := smContext.GetNodeIDByLocalSEID(SEID)
-			upfIP := upfNodeID.ResolveNodeIdToIp().String()
-			delete(smContext.PendingUPF, upfIP)
-			smContext.SubPduSessLog.Debugf("delete pending pfcp response: UPF IP [%s]", upfIP)
+		if smContext.SMContextState == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
+			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
+			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
+			// the modification is in flight, and a re-resolved key would miss PendingUPF and leave the
+			// awaited modify blocked on SBIPFCPCommunicationChan. An absent entry is nothing to drain.
+			upfKey, known := smContext.GetPFCPContextKeyByLocalSEID(SEID)
+			// DeletePendingUPF: see SMContext.PendingUPFLock's declaration.
+			pendingEmpty := known && smContext.DeletePendingUPF(upfKey)
+			smContext.SubPduSessLog.Debugf("delete pending pfcp response: UPF [%s]", upfKey)
 
-			if smContext.PendingUPF.IsEmpty() {
+			if pendingEmpty {
 				smContext.SBIPFCPCommunicationChan <- smf_context.SessionUpdateSuccess
 			}
 
@@ -556,15 +742,14 @@ func HandlePfcpSessionModificationResponse(msg *udp.Message) {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Success[%d]", SEID)
 	} else {
 		smContext.SubPfcpLog.Infof("PFCP Session Modification Failed[%d]", SEID)
-		if smContext.SMContextState == smf_context.SmStatePfcpModify {
+		if smContext.SMContextState == smf_context.SmStatePfcpModify || smContext.RevertOwed.Load() {
 			smContext.SBIPFCPCommunicationChan <- smf_context.SessionUpdateFailed
 		}
 	}
 
-	smContext.SubCtxLog.Debugln("PFCP Session Context")
-	for _, ctx := range smContext.PFCPContext {
-		smContext.SubCtxLog.Debugln(ctx.String())
-	}
+	// No debug dump of PFCPContext here: this handler does not hold SMLock, so iterating the map
+	// would race -- fatally -- a concurrent AllocateLocalSEIDForDataPath insert (e.g. a PSA/ULCL
+	// branch activation). See SMContext.seidToPFCPCtx.
 }
 
 func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
@@ -592,60 +777,33 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 		// TODO fix: SEID should be the value sent by UPF but now the SEID value is from sm context
 	}
 
+	// A response whose cause is missing or unreadable is a node's answer that cannot be taken for an
+	// acceptance, so it is treated as a refusal below rather than dropped: the transport has already
+	// completed the request's transaction on receiving it, so no retry timeout is left to wake the
+	// release waiting on the session's PFCP channel, and dropping it would leave that wait open.
+	causeValue := ie.CauseRequestRejected
 	if rsp.Cause == nil {
-		logger.PfcpLog.Errorln("PFCP Session Deletion Response missing Cause")
-		return
-	}
-
-	causeValue, err := rsp.Cause.Cause()
-	if err != nil {
-		logger.PfcpLog.Errorf("failed to parse Cause IE: %+v", err)
-		return
+		logger.PfcpLog.Errorln("PFCP Session Deletion Response missing Cause; treating it as a refusal")
+	} else if parsed, err := rsp.Cause.Cause(); err != nil {
+		logger.PfcpLog.Errorf("failed to parse Cause IE: %+v; treating the response as a refusal", err)
+	} else {
+		causeValue = parsed
 	}
 
 	if causeValue == ie.CauseRequestAccepted {
 		if smContext.SMContextState == smf_context.SmStatePfcpRelease {
-			upfNodeID := smContext.GetNodeIDByLocalSEID(SEID)
-			upfIP := upfNodeID.ResolveNodeIdToIp().String()
+			// The dispatch-time PFCPContext key (recovered from the response's local SEID), not a
+			// re-resolution of the NodeID: an FQDN UPF's address can move under the DNS refresh while
+			// the deletion is in flight, and a re-resolved key would miss PendingUPF and leave the
+			// awaited release blocked on SBIPFCPCommunicationChan. An absent entry is nothing to drain.
+			upfKey, known := smContext.GetPFCPContextKeyByLocalSEID(SEID)
+			// DeletePendingUPF: releaseTunnel rebuilds this same map under SMLock, which this
+			// handler cannot take (see SMContext.PendingUPFLock's declaration).
+			pendingEmpty := known && smContext.DeletePendingUPF(upfKey)
+			smContext.SubPduSessLog.Debugf("delete pending pfcp response: UPF [%s]", upfKey)
 
-			smContext.SubPduSessLog.Debugf(
-				"[PFCP] Before delete pending UPF count[%d] SEID[%d] UE[%s]",
-				len(smContext.PendingUPF),
-				SEID,
-				smContext.Supi,
-			)
-
-			delete(smContext.PendingUPF, upfIP)
-
-			smContext.SubPduSessLog.Debugf(
-				"[PFCP] After delete pending UPF count[%d] Empty[%t] SEID[%d] UE[%s]",
-				len(smContext.PendingUPF),
-				smContext.PendingUPF.IsEmpty(),
-				SEID,
-				smContext.Supi,
-			)
-
-			smContext.SubPfcpLog.Debugf(
-				"[PFCP] LocalPurged[%v] SEID[%d] UE[%s]",
-				smContext.LocalPurged,
-				SEID,
-				smContext.Supi,
-			)
-
-			if smContext.PendingUPF.IsEmpty() && !smContext.LocalPurged {
-				smContext.SubPfcpLog.Debugf(
-					"[PFCP] Sending SessionReleaseSuccess to channel SEID[%d] UE[%s]",
-					SEID,
-					smContext.Supi,
-				)
-
-				smContext.SBIPFCPCommunicationChan <- smf_context.SessionReleaseSuccess
-
-				smContext.SubPfcpLog.Debugf(
-					"[PFCP] SessionReleaseSuccess sent successfully SEID[%d] UE[%s]",
-					SEID,
-					smContext.Supi,
-				)
+			if pendingEmpty && !smContext.LocalPurged.Load() {
+				smContext.QueuePFCPVerdict(smf_context.SessionReleaseSuccess)
 			}
 		}
 
@@ -655,15 +813,18 @@ func HandlePfcpSessionDeletionResponse(msg *udp.Message) {
 			smContext.Supi,
 		)
 	} else {
-		if smContext.SMContextState == smf_context.SmStatePfcpRelease &&
-			!smContext.LocalPurged {
-			smContext.SubPfcpLog.Debugf(
-				"[PFCP] Sending SessionReleaseSuccess on failure path SEID[%d] UE[%s]",
-				SEID,
-				smContext.Supi,
-			)
-
-			smContext.SBIPFCPCommunicationChan <- smf_context.SessionReleaseSuccess
+		if smContext.SMContextState == smf_context.SmStatePfcpRelease {
+			// A refusal is the answer of one node, so it drains that node from the pending batch
+			// the way an acceptance does, and resumes the waiter only once the batch is empty.
+			// Resuming per refusal queued a second verdict behind the first, and with the verdict
+			// slot taken the send blocked: in adapter mode this runs inline in the goroutine that
+			// reads the slot, with SMLock held. An answer from a session this element holds no
+			// context for (unknown SEID key) has no entry to drain and resumes the waiter outright.
+			upfKey, known := smContext.GetPFCPContextKeyByLocalSEID(SEID)
+			pendingEmpty := !known || smContext.DeletePendingUPF(upfKey)
+			if pendingEmpty && !smContext.LocalPurged.Load() {
+				smContext.QueuePFCPVerdict(smf_context.SessionReleaseSuccess)
+			}
 		}
 
 		smContext.SubPfcpLog.Infof(
@@ -707,93 +868,120 @@ func HandlePfcpSessionReportRequest(msg *udp.Message) {
 	smContext.SMLock.Lock()
 	defer smContext.SMLock.Unlock()
 
-	if smContext.UpCnxState == models.UpCnxState_DEACTIVATED {
-		if req.ReportType.HasDLDR() {
-			downlinkServiceInfo, err := req.DownlinkDataReport.DownlinkDataServiceInformation()
-			if err != nil {
-				logger.PfcpLog.Warnln("DownlinkDataServiceInformation not found in DownlinkDataReport")
-			}
+	// Answer under the SEID the user plane assigned, not the one it addressed us by.
+	// See SMContext.RemoteSEIDByLocalSEID. The no-context branch above cannot do this --
+	// with no context there is nothing to look the value up in -- so it still echoes.
+	responseSEID := SEID
+	if remoteSEID, found := smContext.RemoteSEIDByLocalSEID(SEID); found {
+		responseSEID = remoteSEID
+	} else {
+		smContext.SubPfcpLog.Warnf("no PFCP context for local SEID[%d], answering the report under it", SEID)
+	}
 
-			if downlinkServiceInfo != nil {
-				smContext.SubPfcpLog.Warnln("PFCP Session Report Request DownlinkDataServiceInformation handling is not implemented")
-			}
+	// Default to a rejection carrying DROBU: any path that cannot act on this report
+	// still answers it. TS 29.244 expects a response to every request, and silence left
+	// the UPF retransmitting into nothing while holding traffic it should have released.
+	cause = ie.CauseRequestRejected
+	pfcpSRflag.Drobu = true
 
-			n1n2Request := models.N1N2MessageTransferRequest{}
+	// Report Type is mandatory, and the Downlink Data Report is present if the Report Type indicates
+	// one (TS 29.244 clause 7.5.8.1, Table 7.5.8.1-1). The decoder enforces neither, so an absent
+	// IE is nil. A report lacking either is malformed: it is answered with the rejection above, and
+	// the AMF is not asked to page the UE on its account.
+	malformedReport := false
+	if req.ReportType == nil {
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request missing Report Type")
+		malformedReport = true
+	} else if req.ReportType.HasDLDR() && req.DownlinkDataReport == nil {
+		smContext.SubPfcpLog.Warnln("PFCP Session Report Request announces a Downlink Data Report but carries none")
+		malformedReport = true
+	}
+	if malformedReport {
+		metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID, req.MessageTypeName(), "In", "Failure", missingMandatoryIE)
+	}
+	if !malformedReport && smContext.UpCnxState == models.UPCNXSTATE_DEACTIVATED && req.ReportType.HasDLDR() {
+		downlinkServiceInfo, err := req.DownlinkDataReport.DownlinkDataServiceInformation()
+		if err != nil {
+			logger.PfcpLog.Warnln("DownlinkDataServiceInformation not found in DownlinkDataReport")
+		}
 
-			// TS 23.502 4.2.3.3 3a. Send Namf_Communication_N1N2MessageTransfer Request, SMF->AMF
-			n2SmBuf, err := smf_context.BuildPDUSessionResourceSetupRequestTransfer(smContext)
-			if err != nil {
-				smContext.SubPduSessLog.Errorln("Build PDUSessionResourceSetupRequestTransfer failed:", err)
-				metrics.IncrementResSetupFailureStats(smf_context.SMF_Self().NfInstanceID, smContext.Supi, string(smContext.PDUSessionID), smContext.Dnn)
+		if downlinkServiceInfo != nil {
+			smContext.SubPfcpLog.Warnln("PFCP Session Report Request DownlinkDataServiceInformation handling is not implemented")
+		}
+
+		n1n2Request := models.NewN1N2MessageTransferRequest()
+		defer util.CleanupMultipartTempFiles(n1n2Request)
+
+		// TS 23.502 4.2.3.3 3a. Send Namf_Communication_N1N2MessageTransfer Request, SMF->AMF
+		n2SmBuf, err := smf_context.BuildPDUSessionResourceSetupRequestTransfer(smContext)
+		if err != nil {
+			smContext.SubPduSessLog.Errorln("build PDU Session Resource Setup Request Transfer failed:", err)
+		} else {
+			tmpFile, fileErr := util.CreatePayloadTempFile(n2SmBuf)
+			if fileErr != nil {
+				smContext.SubPduSessLog.Errorf("failed to create temp file: %v", fileErr)
 			} else {
-				n1n2Request.BinaryDataN2Information = n2SmBuf
+				n1n2Request.SetBinaryDataN2Information(tmpFile)
 			}
+		}
 
+		if n1n2Request.GetBinaryDataN2Information() != nil {
 			// n1n2FailureTxfNotifURI to be added in n1n2 request transfer.
 			// It is used as path by AMF to send failure notification message towards SMF
 			n1n2FailureTxfNotifURI := "/nsmf-callback/sm-n1n2failnotify/"
 			n1n2FailureTxfNotifURI += smContext.Ref
 
-			n1n2Request.JsonData = &models.N1N2MessageTransferReqData{
-				PduSessionId: smContext.PDUSessionID,
-				SkipInd:      false,
-				// Temporarily assign SMF itself, TODO: TS 23.502 4.2.3.3 5. Namf_Communication_N1N2TransferFailureNotification
-				N1n2FailureTxfNotifURI: fmt.Sprintf("%s://%s:%d%s",
-					smf_context.SMF_Self().URIScheme,
-					smf_context.SMF_Self().RegisterIPv4,
-					smf_context.SMF_Self().SBIPort,
-					n1n2FailureTxfNotifURI),
-				N2InfoContainer: &models.N2InfoContainer{
-					N2InformationClass: models.N2InformationClass_SM,
-					SmInfo: &models.N2SmInformation{
-						PduSessionId: smContext.PDUSessionID,
-						N2InfoContent: &models.N2InfoContent{
-							NgapIeType: models.NgapIeType_PDU_RES_SETUP_REQ,
-							NgapData: &models.RefToBinaryData{
-								ContentId: "N2SmInformation",
-							},
-						},
-						SNssai: smContext.Snssai,
-					},
-				},
+			n2InfoContent := models.NewN2InfoContent(models.RefToBinaryData{ContentId: "N2SmInformation"})
+			n2InfoContent.SetNgapIeType(models.NGAPIETYPE_PDU_RES_SETUP_REQ)
+			smInfo := models.NewN2SmInformation(smContext.PDUSessionID)
+			smInfo.SetN2InfoContent(*n2InfoContent)
+			if smContext.Snssai != nil {
+				smInfo.SetSNssai(*smContext.Snssai)
 			}
+			n2InfoContainer := models.NewN2InfoContainer(models.N2INFORMATIONCLASS_SM)
+			n2InfoContainer.SetSmInfo(*smInfo)
 
-			rspData, _, err := smContext.CommunicationClient.
-				N1N2MessageCollectionDocumentApi.
-				N1N2MessageTransfer(context.Background(), smContext.Supi, n1n2Request)
-			if err != nil {
-				smContext.SubPfcpLog.Warnf("Send N1N2Transfer failed")
+			// Temporarily assign SMF itself, TODO: TS 23.502 4.2.3.3 5. Namf_Communication_N1N2TransferFailureNotification
+			jsonData := models.NewN1N2MessageTransferReqData()
+			jsonData.SetPduSessionId(smContext.PDUSessionID)
+			jsonData.SetSkipInd(false)
+			jsonData.SetN1n2FailureTxfNotifURI(fmt.Sprintf("%s://%s:%d%s",
+				smf_context.SMF_Self().URIScheme,
+				smf_context.SMF_Self().RegisterIPv4,
+				smf_context.SMF_Self().SBIPort,
+				n1n2FailureTxfNotifURI))
+			jsonData.SetN2InfoContainer(*n2InfoContainer)
+			n1n2Request.SetJsonData(*jsonData)
+
+			rspData, n1n2Err := consumer.SendN1N2TransferWithRediscovery(context.Background(), smContext, n1n2Request)
+			if n1n2Err != nil {
+				smContext.SubPfcpLog.Warnf("send N1N2Transfer failed: %v", n1n2Err)
 			}
-			if rspData.Cause == models.N1N2MessageTransferCause_ATTEMPTING_TO_REACH_UE {
-				smContext.SubPfcpLog.Infof("Receive %v, AMF is able to page the UE", rspData.Cause)
+			if n1n2Err == nil && rspData != nil && rspData.GetCause() == models.N1N2MESSAGETRANSFERCAUSE_ATTEMPTING_TO_REACH_UE {
+				smContext.SubPfcpLog.Infof("receive %v, AMF is able to page the UE", rspData.GetCause())
 
 				pfcpSRflag.Drobu = false
 				cause = ie.CauseRequestAccepted
 			}
-			if rspData.Cause == models.N1N2MessageTransferCause_UE_NOT_RESPONDING {
-				smContext.SubPfcpLog.Infof("Receive %v, UE is not responding to N1N2 transfer message", rspData.Cause)
+			if n1n2Err == nil && rspData != nil && rspData.GetCause() == models.N1N2MESSAGETRANSFERCAUSE_UE_NOT_RESPONDING {
+				smContext.SubPfcpLog.Infof("receive %v, UE is not responding to N1N2 transfer message", rspData.GetCause())
 				// TODO: TS 23.502 4.2.3.3 3c. Failure indication
-
-				// Adding Session report flag to drop buffered packet at UPF
-				pfcpSRflag.Drobu = true
-
-				// Adding Cause rejected since N1N2 Transfer message got rejected.
-				cause = ie.CauseRequestRejected
 			}
-
-			// Sending Session Report Response to UPF.
-			smContext.SubPfcpLog.Infof("Sending Session Report to UPF with Cause %v", cause)
-			err = pfcp_message.SendPfcpSessionReportResponse(msg.RemoteAddr, cause, pfcpSRflag, seqFromUPF, SEID)
-			if err != nil {
-				logger.PfcpLog.Errorf("failed to send PFCP Session Report Response: %+v", err)
-			}
+		} else {
+			smContext.SubPfcpLog.Warnln("skipping N1N2 transfer because N2 SM information is unavailable")
 		}
+	} else {
+		smContext.SubPfcpLog.Warnf("session report not actionable: UP connection state %v, report type %v",
+			smContext.UpCnxState, req.ReportType)
 	}
 
-	// TS 23.502 4.2.3.3 2b. Send Data Notification Ack, SMF->UPF
-	//	cause.CauseValue = ie.CauseRequestAccepted
-	// TODO fix: SEID should be the value sent by UPF but now the SEID value is from sm context
-	// pfcp_message.SendPfcpSessionReportResponse(msg.RemoteAddr, cause, seqFromUPF, SEID)
+	// TS 23.502 4.2.3.3 2b. Data Notification Ack, SMF->UPF. Sent on every path: the
+	// cause says whether the report was acted on, and a peer can interpret a cause.
+	smContext.SubPfcpLog.Infof("sending Session Report to UPF with Cause %v", cause)
+
+	if err := pfcp_message.SendPfcpSessionReportResponse(msg.RemoteAddr, cause, pfcpSRflag, seqFromUPF, responseSEID); err != nil {
+		logger.PfcpLog.Errorf("failed to send PFCP Session Report Response: %+v", err)
+	}
 }
 
 func HandlePfcpSessionReportResponse(msg *udp.Message) {

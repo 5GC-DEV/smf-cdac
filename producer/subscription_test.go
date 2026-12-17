@@ -6,14 +6,13 @@ package producer
 
 import (
 	"fmt"
-	"net/http"
 	"os"
 	"testing"
 
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/openapi/v2/utils"
 	smfContext "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
-	"github.com/stretchr/testify/assert"
 )
 
 var (
@@ -47,21 +46,14 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 		callCountNRFCacheRemoveNfProfileFromNrfCache++
 		return true
 	}
-	udmProfile := models.NfProfileNotificationData{
-		UdrInfo: &models.UdrInfo{
-			SupportedDataSets: []models.DataSetId{
-				models.DataSetId_SUBSCRIPTION,
-			},
+	udmProfile := models.NewNotificationDataAllOfNfProfile(nfInstanceID, "UDM", "DEREGISTERED")
+	udrInfo := models.UdrInfo{
+		SupportedDataSets: []models.DataSetId{
+			models.DATASETID_SUBSCRIPTION,
 		},
-		NfInstanceId: nfInstanceID,
-		NfType:       "UDM",
-		NfStatus:     "DEREGISTERED",
 	}
-	badRequestProblem := models.ProblemDetails{
-		Status: http.StatusBadRequest,
-		Cause:  "MANDATORY_IE_MISSING",
-		Detail: "Missing IE [Event]/[NfInstanceUri] in NotificationData",
-	}
+	udmProfile.SetUdrInfo(udrInfo)
+	badRequestProblem := utils.ProblemDetailsMandatoryIeMissing("Missing IE [Event]/[NfInstanceUri] in NotificationData")
 	parameters := []struct {
 		expectedProblem                                      *models.ProblemDetails
 		testName                                             string
@@ -69,7 +61,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 		nfInstanceId                                         string
 		nfInstanceIdForSubscription                          string
 		subscriptionID                                       string
-		notificationEventType                                string
+		notificationEventType                                models.NotificationEventType
 		expectedCallCountSendRemoveSubscription              int
 		expectedCallCountNRFCacheRemoveNfProfileFromNrfCache int
 		enableNrfCaching                                     bool
@@ -81,7 +73,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			1,
 			1,
 			true,
@@ -93,7 +85,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			"",
 			"",
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			0,
 			1,
 			true,
@@ -105,7 +97,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			1,
 			0,
 			false,
@@ -117,7 +109,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_REGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_REGISTERED,
 			0,
 			0,
 			true,
@@ -129,25 +121,25 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			1,
 			1,
 			true,
 		},
 		{
-			&badRequestProblem,
+			badRequestProblem,
 			"Notification event type DEREGISTERED NRF caching is enabled NfInstanceUri in notificationData is empty",
 			"Return StatusBadRequest with cause MANDATORY_IE_MISSING",
 			"",
 			"",
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			0,
 			0,
 			true,
 		},
 		{
-			&badRequestProblem,
+			badRequestProblem,
 			"Notification event type empty NRF caching is enabled",
 			"Return StatusBadRequest with cause MANDATORY_IE_MISSING",
 			nfInstanceID,
@@ -161,23 +153,47 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 	}
 	for i := range parameters {
 		t.Run(fmt.Sprintf("NfSubscriptionStatusNotify testname %v result %v", parameters[i].testName, parameters[i].result), func(t *testing.T) {
+			prevEnableNrfCaching := smfContext.SMF_Self().EnableNrfCaching
 			smfContext.SMF_Self().EnableNrfCaching = parameters[i].enableNrfCaching
 			smfContext.SMF_Self().NfStatusSubscriptions.Store(parameters[i].nfInstanceIdForSubscription, parameters[i].subscriptionID)
+			t.Cleanup(func() {
+				callCountSendRemoveSubscription = 0
+				callCountNRFCacheRemoveNfProfileFromNrfCache = 0
+				smfContext.SMF_Self().NfStatusSubscriptions.Delete(parameters[i].nfInstanceIdForSubscription)
+				smfContext.SMF_Self().EnableNrfCaching = prevEnableNrfCaching
+			})
 			notificationData := models.NotificationData{
-				Event:          models.NotificationEventType(parameters[i].notificationEventType),
+				Event:          parameters[i].notificationEventType,
 				NfInstanceUri:  parameters[i].nfInstanceId,
-				NfProfile:      &udmProfile,
+				NfProfile:      udmProfile,
 				ProfileChanges: []models.ChangeItem{},
 			}
 			err := NfSubscriptionStatusNotifyProcedure(notificationData)
-			assert.Equal(t, parameters[i].expectedProblem, err, "NfSubscriptionStatusNotifyProcedure is failed.")
-			// Subscription is removed.
-			assert.Equal(t, parameters[i].expectedCallCountSendRemoveSubscription, callCountSendRemoveSubscription, "Subscription is not removed.")
-			// NF Profile is removed from NRF cache.
-			assert.Equal(t, parameters[i].expectedCallCountNRFCacheRemoveNfProfileFromNrfCache, callCountNRFCacheRemoveNfProfileFromNrfCache, "NF Profile is not removed from NRF cache.")
-			callCountSendRemoveSubscription = 0
-			callCountNRFCacheRemoveNfProfileFromNrfCache = 0
-			smfContext.SMF_Self().NfStatusSubscriptions.Delete(parameters[i].nfInstanceIdForSubscription)
+			if parameters[i].expectedProblem == nil {
+				if err != nil {
+					t.Errorf("NfSubscriptionStatusNotifyProcedure error mismatch. got = %v, want = nil (NfSubscriptionStatusNotifyProcedure is failed)", err)
+				}
+			} else {
+				if err == nil {
+					t.Fatalf("NfSubscriptionStatusNotifyProcedure error mismatch. got = nil, want = %v (NfSubscriptionStatusNotifyProcedure is failed)", parameters[i].expectedProblem)
+				}
+				if err.GetStatus() != parameters[i].expectedProblem.GetStatus() ||
+					err.GetCause() != parameters[i].expectedProblem.GetCause() ||
+					err.GetTitle() != parameters[i].expectedProblem.GetTitle() ||
+					err.GetDetail() != parameters[i].expectedProblem.GetDetail() {
+					t.Errorf("NfSubscriptionStatusNotifyProcedure error mismatch. got status=%d cause=%q title=%q detail=%q, want status=%d cause=%q title=%q detail=%q (NfSubscriptionStatusNotifyProcedure is failed)",
+						err.GetStatus(), err.GetCause(), err.GetTitle(), err.GetDetail(),
+						parameters[i].expectedProblem.GetStatus(), parameters[i].expectedProblem.GetCause(), parameters[i].expectedProblem.GetTitle(), parameters[i].expectedProblem.GetDetail())
+				}
+			}
+			if callCountSendRemoveSubscription != parameters[i].expectedCallCountSendRemoveSubscription {
+				t.Errorf("Subscription removal count mismatch. got = %d, want = %d (Subscription is not removed)",
+					callCountSendRemoveSubscription, parameters[i].expectedCallCountSendRemoveSubscription)
+			}
+			if callCountNRFCacheRemoveNfProfileFromNrfCache != parameters[i].expectedCallCountNRFCacheRemoveNfProfileFromNrfCache {
+				t.Errorf("NF Profile cache removal count mismatch. got = %d, want = %d (NF Profile is not removed from NRF cache)",
+					callCountNRFCacheRemoveNfProfileFromNrfCache, parameters[i].expectedCallCountNRFCacheRemoveNfProfileFromNrfCache)
+			}
 		})
 	}
 }

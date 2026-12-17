@@ -16,13 +16,11 @@ package callback
 
 import (
 	"net/http"
-	"net/url"
-	"path"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/omec-project/openapi/v2"
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/openapi/v2/utils"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/fsm"
 	"github.com/omec-project/smf/logger"
@@ -38,73 +36,50 @@ func HTTPSmPolicyUpdateNotification(c *gin.Context) {
 
 	reqBody, err := c.GetRawData()
 	if err != nil {
-		logger.PduSessLog.Errorf("error reading body: %v", err)
-	}
-
-	err = openapi.Deserialize(&request, reqBody, c.ContentType())
-	if err != nil {
-		logger.PduSessLog.Errorln("deserialize request failed:", err)
-		c.JSON(400, gin.H{"error": "invalid body"})
+		logger.PduSessLog.Errorf("error: %v", err)
+		problemDetail := utils.ProblemDetailsSystemFailure(err.Error())
+		c.JSON(http.StatusInternalServerError, problemDetail)
 		return
 	}
 
-	// 1) Extract IMSI from ResourceUri
-	imsi := extractIMSIFromResourceURI(request.ResourceUri)
-
-	logger.PduSessLog.Infof("PCF CALLBACK ResourceUri=%s Parsed IMSI=%s",
-		request.ResourceUri, imsi)
-
-	// 2) Get all IMS contexts (optionally filtered by IMSI)
-	matchedContexts := smf_context.GetSMContextsByDnnAndImsi("ims", imsi)
-
-	if len(matchedContexts) == 0 {
-		logger.PduSessLog.Errorf("No IMS SMContext found for IMSI=%s", imsi)
-		c.JSON(404, gin.H{"error": "No matching IMS SMContext"})
+	err = openapi.Decode(&request, reqBody, c.ContentType())
+	if err != nil {
+		problemDetail := "[Request Body] " + err.Error()
+		rsp := utils.ProblemDetailsMalformedRequestSyntax(problemDetail)
+		logger.PduSessLog.Errorf("deserialize request failed: %s", err.Error())
+		c.JSON(http.StatusBadRequest, rsp)
 		return
 	}
 
-	logger.PduSessLog.Infof("Applying PCF update to %d IMS sessions", len(matchedContexts))
+	reqWrapper := httpwrapper.NewRequest(c.Request, request)
+	reqWrapper.Params["smContextRef"] = c.Params.ByName("smContextRef")
 
-	// 3) Apply update to each context
-	for _, smCtx := range matchedContexts {
-		logger.PduSessLog.Infof("Applying PCF update to SUPI=%s PDU=%d Ref=%s",
-			smCtx.Supi, smCtx.PDUSessionID, smCtx.Ref)
+	smContextRef := reqWrapper.Params["smContextRef"]
+	logger.PduSessLog.Infof("HTTPSmPolicyUpdateNotification received for UUID = %v", smContextRef)
 
-		txn := transaction.NewTransaction(
-			request,
-			nil,
-			svcmsgtypes.SmPolicyUpdateNotification,
-		)
-
-		txn.Ctxt = smCtx
-		txn.CtxtKey = smCtx.Ref
-
-		go txn.StartTxnLifeCycle(fsm.SmfTxnFsmHandle)
-		<-txn.Status
+	txn := transaction.NewTransaction(reqWrapper.Body.(models.SmPolicyNotification), nil, svcmsgtypes.SmPolicyUpdateNotification)
+	txn.CtxtKey = smContextRef
+	go txn.StartTxnLifeCycle(fsm.SmfTxnFsmHandle)
+	<-txn.Status // wait for txn to complete at SMF
+	HTTPResponse, ok := txn.Rsp.(*httpwrapper.Response)
+	if !ok || HTTPResponse == nil {
+		logger.PduSessLog.Errorf("SM Policy update transaction finished without HTTP response: err=%v", txn.Err)
+		c.JSON(http.StatusInternalServerError, utils.ProblemDetailsSystemFailure("SM Policy update transaction failed"))
+		return
 	}
 
-	c.Status(http.StatusNoContent)
-}
+	for key, val := range HTTPResponse.Header {
+		c.Header(key, val[0])
+	}
 
-// Helper function to extract IMSI from ResourceUri
-func extractIMSIFromResourceURI(resourceURI string) string {
-	u, err := url.Parse(resourceURI)
+	resBody, err := openapi.SetBody(HTTPResponse.Body, "application/json")
 	if err != nil {
-		return ""
+		logger.PduSessLog.Errorln(err)
+		problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
+		c.JSON(http.StatusInternalServerError, problemDetails)
+		return
 	}
-
-	base := path.Base(u.Path) // "imsi-001010000000001-6"
-
-	// Remove last "-<pduSessionId>"
-	if idx := strings.LastIndex(base, "-"); idx > 0 {
-		base = base[:idx] // "imsi-001010000000001"
-	}
-
-	if !strings.HasPrefix(base, "imsi-") {
-		return ""
-	}
-
-	return base
+	c.Data(HTTPResponse.Status, "application/json", resBody.Bytes())
 }
 
 func SmPolicyControlTerminationRequestNotification(c *gin.Context) {

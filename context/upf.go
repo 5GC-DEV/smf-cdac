@@ -13,7 +13,6 @@ import (
 	"net"
 	"reflect"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -81,9 +80,18 @@ type UPF struct {
 	RecoveryTimeStamp RecoveryTimeStamp
 	NodeID            NodeID
 	UPFStatus         UPFStatus
-	uuid              uuid.UUID
-	Port              uint16
-	NHeartBeat        uint8
+	// SessionsRetained records whether the node set PSREI in its answer to the association this
+	// element holds: that it kept the PFCP sessions of the association before it (TS 29.244 clause
+	// 6.2.6.2.2). Without it the node deleted them, whatever its recovery timestamp says. Set with
+	// UPFStatus and RecoveryTimeStamp, under UpfLock.
+	SessionsRetained bool
+	// AssociationSetupSentAt records when UPFStatus last became AssociatedSettingUp, so a
+	// lost or delayed response can be detected and the association retried instead of the
+	// UPF being stuck in that state forever.
+	AssociationSetupSentAt time.Time
+	uuid                   uuid.UUID
+	Port                   uint16
+	NHeartBeat             uint8
 
 	// lock
 	UpfLock sync.RWMutex
@@ -91,9 +99,9 @@ type UPF struct {
 
 // UPFSelectionParams ... parameters for upf selection
 type UPFSelectionParams struct {
-	DnnList []string
-	SNssai  *SNssai
-	Dnai    string
+	Dnn    string
+	SNssai *SNssai
+	Dnai   string
 }
 
 // UPFInterfaceInfo store the UPF interface information
@@ -164,20 +172,12 @@ func (i *UPFInterfaceInfo) IP(pduSessType uint8) (net.IP, error) {
 }
 
 func (upfSelectionParams *UPFSelectionParams) String() string {
-	if upfSelectionParams == nil {
-		return "UPFSelectionParams is nil"
-	}
 	str := ""
-	// Handle the DnnList
-	if len(upfSelectionParams.DnnList) > 0 {
-		str += "Dnn List: "
-		for _, dnn := range upfSelectionParams.DnnList {
-			str += fmt.Sprintf("%s ", dnn)
-		}
-		str += "\n"
-	} else {
-		str += "Dnn List is empty\n"
+	Dnn := upfSelectionParams.Dnn
+	if Dnn != "" {
+		str += fmt.Sprintf("Dnn: %s\n", Dnn)
 	}
+
 	SNssai := upfSelectionParams.SNssai
 	if SNssai != nil {
 		str += fmt.Sprintf("Sst: %d, Sd: %s\n", int(SNssai.Sst), SNssai.Sd)
@@ -224,8 +224,6 @@ func NewUPF(nodeID *NodeID, ifaces []factory.InterfaceUpfInfoItem) (upf *UPF) {
 	upf = new(UPF)
 	upf.uuid = uuid.New()
 
-	upfPool.Store(upf.UUID(), upf)
-
 	// Initialize context
 	upf.UPFStatus = NotAssociated
 	upf.NodeID = *nodeID
@@ -242,45 +240,113 @@ func NewUPF(nodeID *NodeID, ifaces []factory.InterfaceUpfInfoItem) (upf *UPF) {
 		upIface := NewUPFInterfaceInfo(&iface)
 
 		switch iface.InterfaceType {
-		case models.UpInterfaceType_N3:
+		case models.UPINTERFACETYPE_N3:
 			upf.N3Interfaces = append(upf.N3Interfaces, *upIface)
-		case models.UpInterfaceType_N9:
+		case models.UPINTERFACETYPE_N9:
 			upf.N9Interfaces = append(upf.N9Interfaces, *upIface)
 		}
 	}
 
+	// Published last: the heartbeat loop ranges the pool, and a record stored before it was
+	// initialised could be read half-made. The store is what orders these writes before any
+	// reader's load.
+	upfPool.Store(upf.UUID(), upf)
 	return upf
+}
+
+// OnRestart is called when a UPF is observed to have restarted, with the node identity and the
+// recovery state that was observed.
+//
+// It is a hook rather than a direct call because the restoration lives in the producer package,
+// which reaches the PFCP adapter through pfcp/message; the adapter calling producer directly would
+// close that cycle. Both the native and the adapter datapath set it through this one variable so
+// that a restart is acted on the same way whichever of the two is in use.
+//
+// The recovery state is passed because several exchanges can carry the same restart -- a liveness
+// response and the re-association that follows it, seconds apart. It is what tells one restart from
+// the next; without it, a second observation cannot be distinguished from a node that has restarted
+// twice, and the two restorations displace each other.
+var OnRestart func(nodeID NodeID, recovery time.Time)
+
+// HasRestarted reports whether a recovery timestamp just received differs from the one already held
+// for this UPF, which is the only evidence that the UPF lost its state.
+//
+// A UPF that has merely stopped answering — a liveness timeout, an exhausted retry count, a
+// transition to NotAssociated — still holds every rule installed on it. Treating that as a restart
+// would re-install sessions over forwarding state that is working. A zero held value means this SMF
+// has not seen the UPF before, which is a first association rather than a restart.
+//
+// Compared at second granularity, and with Unix rather than !=. A PFCP recovery timestamp carries
+// whole seconds since the epoch and nothing finer, so anything below a second is not information
+// the peer sent. Comparing time.Time values with != also compares their monotonic reading and
+// location, which makes two timestamps describing the same second differ for reasons that have
+// nothing to do with the UPF.
+//
+// Which sites are restart evidence, and which are not, as of this change:
+//
+//	restart evidence -- a received recovery timestamp, compared before the held value is replaced
+//	  pfcp/handler/handler.go   heartbeat response, association setup request, association setup response
+//	  pfcp/adapter/adapter.go   heartbeat response, association setup response
+//
+//	NOT restart evidence -- the peer stopped answering, or this is a first association
+//	  pfcp/handler/handler.go   UPFStatus = NotAssociated on a heartbeat with no known UPF
+//	  pfcp/adapter/adapter.go   UPFStatus = NotAssociated on heartbeat failure
+//	  context/upf.go            UPFStatus = NotAssociated at construction
+//
+// Wiring restoration to the second group would re-install sessions on a node that never lost them.
+// HeldRecovery returns the recovery timestamp this element holds for the node: the one the
+// association handlers last recorded, which identifies the incarnation it is associated with.
+func (upf *UPF) HeldRecovery() time.Time {
+	upf.UpfLock.RLock()
+	defer upf.UpfLock.RUnlock()
+	return upf.RecoveryTimeStamp.RecoveryTimeStamp
+}
+
+// AssociatedIncarnation returns the recovery timestamp of the incarnation of the node this element
+// is associated with, whether it is associated at all, and whether that association retained the
+// sessions of the one before it, read together under UpfLock.
+//
+// The held timestamp alone does not identify that incarnation. A heartbeat that reports a restart
+// marks the node NotAssociated but leaves the previous incarnation's timestamp held until the
+// re-association replaces it, so in between it names an incarnation that no longer exists.
+func (upf *UPF) AssociatedIncarnation() (recovery time.Time, associated, retained bool) {
+	upf.UpfLock.RLock()
+	defer upf.UpfLock.RUnlock()
+	return upf.RecoveryTimeStamp.RecoveryTimeStamp, upf.UPFStatus == AssociatedSetUpSuccess, upf.SessionsRetained
+}
+
+func (upf *UPF) HasRestarted(received time.Time) bool {
+	held := upf.RecoveryTimeStamp.RecoveryTimeStamp
+	if held.IsZero() {
+		return false
+	}
+	return received.Unix() != held.Unix()
 }
 
 // *** add unit test ***//
 // GetInterface return the UPFInterfaceInfo that match input cond
-func (upf *UPF) GetInterface(interfaceType models.UpInterfaceType, dnn string) *UPFInterfaceInfo {
-	logger.CtxLog.Infof("DNN: %v", dnn)
+//
+// It reads the interfaces under UpfLock, because a configuration update replaces them on a UPF
+// that returns to the configuration while its sessions use it. The lists are only ever replaced,
+// never changed in place, so the entry returned stays as it was read.
+func (upf *UPF) GetInterface(interfaceType models.UPInterfaceType, dnn string) *UPFInterfaceInfo {
+	upf.UpfLock.RLock()
+	defer upf.UpfLock.RUnlock()
 	switch interfaceType {
-	case models.UpInterfaceType_N3:
-		logger.CtxLog.Infof("Total UPF N3 Interfaces: %d", len(upf.N3Interfaces))
-		for i, iface := range upf.N3Interfaces {
-			logger.CtxLog.Infof("Checking UPF N3 Interface: %v", iface.NetworkInstance)
-
-			// Split multiple DNNs and check if dnn exists
-			dnnList := strings.Split(iface.NetworkInstance, ",")
-			for _, d := range dnnList {
-				if strings.TrimSpace(d) == strings.TrimSpace(dnn) {
-					return &upf.N3Interfaces[i]
-				}
+	case models.UPINTERFACETYPE_N3:
+		n3Interfaces := upf.N3Interfaces
+		for i, iface := range n3Interfaces {
+			logger.CtxLog.Debugf("checking N3 interface %d: NetworkInstance: %s, Requested DNN: %s", i, iface.NetworkInstance, dnn)
+			if iface.NetworkInstance == dnn {
+				return &n3Interfaces[i]
 			}
 		}
-	case models.UpInterfaceType_N9:
-		logger.CtxLog.Infof("Total UPF N9 Interfaces: %d", len(upf.N9Interfaces))
-		for i, iface := range upf.N9Interfaces {
-			logger.CtxLog.Infof("Checking UPF N9 Interface: %v", iface.NetworkInstance)
-
-			// Split multiple DNNs and check if dnn exists
-			dnnList := strings.Split(iface.NetworkInstance, ",")
-			for _, d := range dnnList {
-				if strings.TrimSpace(d) == strings.TrimSpace(dnn) {
-					return &upf.N9Interfaces[i]
-				}
+	case models.UPINTERFACETYPE_N9:
+		n9Interfaces := upf.N9Interfaces
+		for i, iface := range n9Interfaces {
+			logger.CtxLog.Debugf("checking N9 interface %d: NetworkInstance: %s, Requested DNN: %s", i, iface.NetworkInstance, dnn)
+			if iface.NetworkInstance == dnn {
+				return &n9Interfaces[i]
 			}
 		}
 	}
@@ -288,17 +354,26 @@ func (upf *UPF) GetInterface(interfaceType models.UpInterfaceType, dnn string) *
 	return nil
 }
 
+// PFCPPort is the port the UPF's PFCP messages are sent to, for a caller that does not hold
+// UpfLock. A configuration update writes it under that lock when the UPF returns to the
+// configuration while its sessions use it.
+func (upf *UPF) PFCPPort() uint16 {
+	upf.UpfLock.RLock()
+	defer upf.UpfLock.RUnlock()
+	return upf.Port
+}
+
 func (upf *UPF) PFCPAddr() *net.UDPAddr {
 	return &net.UDPAddr{
 		IP:   upf.NodeID.ResolveNodeIdToIp(),
-		Port: factory.DEFAULT_PFCP_PORT,
+		Port: int(DefaultPfcpPort),
 	}
 }
 
 // *** add unit test ***//
 func RetrieveUPFNodeByNodeID(nodeID NodeID) *UPF {
 	var targetUPF *UPF = nil
-	upfPool.Range(func(key, value interface{}) bool {
+	upfPool.Range(func(key, value any) bool {
 		curUPF := value.(*UPF)
 		if curUPF.NodeID.NodeIdType != nodeID.NodeIdType &&
 			(curUPF.NodeID.NodeIdType == NodeIdTypeFqdn || nodeID.NodeIdType == NodeIdTypeFqdn) {
@@ -315,14 +390,40 @@ func RetrieveUPFNodeByNodeID(nodeID NodeID) *UPF {
 		}
 		return true
 	})
-
+	logger.CtxLog.Debugf("retrieveUPF - targetUPF:[%+v]", targetUPF)
 	return targetUPF
+}
+
+// RegisteredUPFs returns every UPF record the SMF holds, whether or not the current
+// configuration uses it.
+func RegisteredUPFs() []*UPF {
+	var upfs []*UPF
+	upfPool.Range(func(_, value any) bool {
+		upfs = append(upfs, value.(*UPF))
+		return true
+	})
+	return upfs
+}
+
+// findUPFByNodeID returns the UPF registered under exactly this NodeID, or nil.
+// Unlike RetrieveUPFNodeByNodeID it never resolves names: it is called while the
+// SMF context lock is held.
+func findUPFByNodeID(nodeID NodeID) *UPF {
+	var found *UPF
+	upfPool.Range(func(_, value any) bool {
+		if upf := value.(*UPF); upf.NodeID.Equal(nodeID) {
+			found = upf
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // *** add unit test ***//
 func RemoveUPFNodeByNodeID(nodeID NodeID) bool {
 	upfID := ""
-	upfPool.Range(func(key, value interface{}) bool {
+	upfPool.Range(func(key, value any) bool {
 		upfID = key.(string)
 		upf := value.(*UPF)
 		if upf.NodeID.NodeIdType != nodeID.NodeIdType &&
@@ -425,7 +526,16 @@ func (upf *UPF) qerID() (uint32, error) {
 func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	var pdr *PDR
 	var err error
-	logger.CtxLog.Debugf("[DP][BuildCreatePdrFromPccRule][Enter] UPF=%s Rule=%s Precedence=%d uuid=%s", upf.NodeID.ResolveNodeIdToIp().String(), rule.PccRuleId, rule.Precedence, upf.uuid.String())
+
+	// Flow information is optional in TS 29.512 table 5.6.2.6-1: a PCC rule may identify an
+	// application instead of a flow, and the PCF sends one with no flowInfos at all. Reading the
+	// first entry regardless took the SMF down while the tunnel was being built for such a rule.
+	// Refused before a PDR is allocated, so a rule this cannot describe costs no PDR ID and no
+	// FAR from the pools.
+	if len(rule.FlowInfos) == 0 {
+		return nil, fmt.Errorf("PCC rule %s carries no flow information", rule.PccRuleId)
+	}
+
 	// create empty PDR
 	if pdr, err = upf.AddPDR(); err != nil {
 		logger.CtxLog.Errorf("[DP][BuildCreatePdrFromPccRule][Error] UPF=%s Rule=%s failed to allocate PDR err=%v uuid=%s", upf.NodeID.ResolveNodeIdToIp().String(), rule.PccRuleId, err, upf.uuid.String())
@@ -439,12 +549,11 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	flow := rule.FlowInfos[0]
 
 	// Flow Description
-	if flow.FlowDescription != "" {
+	if flow.GetFlowDescription() != "" {
 		sdfFilter.Fd = true
-		sdfFilter.FlowDescription = []byte(flow.FlowDescription)
+		sdfFilter.FlowDescription = []byte(flow.GetFlowDescription())
 		sdfFilter.LengthOfFlowDescription = uint16(len(sdfFilter.FlowDescription))
-		if id, err := strconv.ParseUint(flow.PackFiltId, 10, 32); err != nil {
-			logger.CtxLog.Errorf("[DP][BuildCreatePdrFromPccRule][Error] UPF=%s Rule=%s invalid PackFiltId=%s err=%v uuid=%s", upf.NodeID.ResolveNodeIdToIp().String(), rule.PccRuleId, flow.PackFiltId, err, upf.uuid.String())
+		if id, err := strconv.ParseUint(flow.GetPackFiltId(), 10, 32); err != nil {
 			return nil, err
 		} else {
 			logger.CtxLog.Debugf("[DP][BuildCreatePdrFromPccRule][SDF][FlowDescription] Rule=%s FilterID=%d Desc=%s uuid=%s", rule.PccRuleId, sdfFilter.SdfFilterId, flow.FlowDescription, upf.uuid.String())
@@ -453,23 +562,21 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	}
 
 	// ToS Traffic Class
-	if flow.TosTrafficClass != "" {
+	if flow.TosTrafficClass.IsSet() {
 		sdfFilter.Ttc = true
-		sdfFilter.TosTrafficClass = []byte(flow.TosTrafficClass)
+		sdfFilter.TosTrafficClass = []byte(flow.GetTosTrafficClass())
 	}
 
 	// Flow Label
-	if flow.FlowLabel != "" {
+	if flow.FlowLabel.IsSet() {
 		sdfFilter.Fl = true
-		sdfFilter.FlowLabel = []byte(flow.FlowLabel)
-		logger.CtxLog.Debugf("[DP][BuildCreatePdrFromPccRule][SDF][FlowLabel] Rule=%s Value=%s uuid=%s", rule.PccRuleId, flow.FlowLabel, upf.uuid.String())
+		sdfFilter.FlowLabel = []byte(flow.GetFlowLabel())
 	}
 
 	// Security Parameter Index
-	if flow.Spi != "" {
+	if flow.Spi.IsSet() {
 		sdfFilter.Spi = true
-		sdfFilter.SecurityParameterIndex = []byte(flow.Spi)
-		logger.CtxLog.Debugf("[DP][BuildCreatePdrFromPccRule][SDF][SPI] Rule=%s Value=%s uuid=%s", rule.PccRuleId, flow.Spi, upf.uuid.String())
+		sdfFilter.SecurityParameterIndex = []byte(flow.GetSpi())
 	}
 
 	pdi := PDI{
@@ -477,8 +584,13 @@ func (upf *UPF) BuildCreatePdrFromPccRule(rule *models.PccRule) (*PDR, error) {
 	}
 
 	pdr.PDI = pdi
-	pdr.Precedence = uint32(rule.Precedence)
-	logger.CtxLog.Debugf("[DP][BuildCreatePdrFromPccRule][Exit] UPF=%s Rule=%s PDRID=%d Precedence=%d uuid=%s", upf.NodeID.ResolveNodeIdToIp().String(), rule.PccRuleId, pdr.PDRID, pdr.Precedence, upf.uuid.String())
+	// A negative precedence is out of a PDR's unsigned range, and converted it wrapped to about 4
+	// billion and put the rule last. Left zero it reads as unset, and the tunnel build gives the PDR
+	// its default.
+	if precedence := rule.GetPrecedence(); precedence > 0 {
+		pdr.Precedence = uint32(precedence)
+	}
+
 	return pdr, nil
 }
 
@@ -572,6 +684,18 @@ func (upf *UPF) RemovePDR(pdr *PDR) (err error) {
 	upf.pdrIDGenerator.FreeID(int64(pdr.PDRID))
 	upf.pdrPool.Delete(pdr.PDRID)
 	return nil
+}
+
+// HoldsPDR reports whether the PDR with this identifier is still allocated from this UPF's pool.
+func (upf *UPF) HoldsPDR(pdrID uint16) bool {
+	_, ok := upf.pdrPool.Load(pdrID)
+	return ok
+}
+
+// HoldsFAR reports whether the FAR with this identifier is still allocated from this UPF's pool.
+func (upf *UPF) HoldsFAR(farID uint32) bool {
+	_, ok := upf.farPool.Load(farID)
+	return ok
 }
 
 // *** add unit test ***//

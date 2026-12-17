@@ -1,3 +1,4 @@
+// Copyright (C) 2024-Present Intel Corporation
 // SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
 // Copyright 2019 free5GC.org
 //
@@ -11,17 +12,15 @@ package factory
 
 import (
 	"fmt"
-	"os"
 	"sync"
 
 	"github.com/omec-project/smf/logger"
-	"gopkg.in/yaml.v2"
+	"github.com/omec-project/util/nfconfig"
 )
 
 var (
 	SmfConfig         Config
 	UERoutingConfig   RoutingConfig
-	UpdatedSmfConfig  UpdateSmfConfig
 	SmfConfigSyncLock sync.Mutex
 )
 
@@ -31,36 +30,26 @@ var (
 // If GRPC client does not exist, creates it. If client exists but GRPC connectivity is not ready,
 // then it closes the existing client start a new client.
 func InitConfigFactory(f string) error {
-	if content, err := os.ReadFile(f); err != nil {
+	SmfConfig = Config{}
+
+	if err := nfconfig.LoadYAML(f, &SmfConfig); err != nil {
 		return err
-	} else {
-		SmfConfig = Config{}
-
-		if yamlErr := yaml.Unmarshal(content, &SmfConfig); yamlErr != nil {
-			return yamlErr
-		}
-
-		if SmfConfig.Configuration.WebuiUri == "" {
-			SmfConfig.Configuration.WebuiUri = "webui:9876"
-		}
-
-		logger.CfgLog.Infof("PCSCF IPv4: %v", SmfConfig.Configuration.PCSCFInfo.IPv4Addr)
 	}
+
+	setT3591Defaults()
+
+	webuiUri, err := nfconfig.ResolveWebuiUri(SmfConfig.Configuration.WebuiUri, logger.CfgLog)
+	if err != nil {
+		return err
+	}
+	SmfConfig.Configuration.WebuiUri = webuiUri
 	return nil
 }
 
 func InitRoutingConfigFactory(f string) error {
-	if content, err := os.ReadFile(f); err != nil {
-		return err
-	} else {
-		UERoutingConfig = RoutingConfig{}
+	UERoutingConfig = RoutingConfig{}
 
-		if yamlErr := yaml.Unmarshal(content, &UERoutingConfig); yamlErr != nil {
-			return yamlErr
-		}
-	}
-
-	return nil
+	return nfconfig.LoadYAML(f, &UERoutingConfig)
 }
 
 func CheckConfigVersion() error {
@@ -83,4 +72,26 @@ func CheckConfigVersion() error {
 	logger.CfgLog.Infof("UE-Routing config version [%s]", currentVersion)
 
 	return nil
+}
+
+// setT3591Defaults fills in the T3591 block so that an absent or partial configuration behaves
+// as the specification requires rather than as a zero value. ExpireTime is deliberately left at
+// zero when unset: that is what selects automatic resolution, and only an explicit value
+// overrides it.
+func setT3591Defaults() {
+	if SmfConfig.Configuration == nil {
+		return
+	}
+	if SmfConfig.Configuration.T3591 == nil {
+		SmfConfig.Configuration.T3591 = &TimerValue{}
+	}
+	if SmfConfig.Configuration.T3591.Enable == nil {
+		enable := true
+		SmfConfig.Configuration.T3591.Enable = &enable
+	}
+	if SmfConfig.Configuration.T3591.MaxRetryTimes <= 0 {
+		// TS 24.501 table 10.3.2 NOTE 1: the procedure is aborted on the fifth expiry, so the
+		// command is retransmitted on the first four.
+		SmfConfig.Configuration.T3591.MaxRetryTimes = 4
+	}
 }

@@ -9,135 +9,106 @@ import (
 
 	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/openapi/v2/utils"
+)
+
+const (
+	errKeyDnnDeniedError  = "DnnDeniedError"
+	errKeyDnnNotSupported = "DnnNotSupported"
 )
 
 var (
-	N1SmError = models.ProblemDetails{
-		Title:  "Invalid N1 Message",
-		Status: http.StatusForbidden,
-		Detail: "N1 Message Error",
-		Cause:  "N1_SM_ERROR",
-	}
-	DnnDeniedError = models.ProblemDetails{
-		Title:         "DNN Denied",
-		Status:        http.StatusForbidden,
-		Detail:        "The subscriber does not have the necessary subscription to access the DNN",
-		Cause:         "DNN_DENIED",
-		InvalidParams: nil,
-	}
-	DnnNotSupported = models.ProblemDetails{
-		Title:         "DNN Not Supported",
-		Status:        http.StatusForbidden,
-		Detail:        "The DNN is not supported by the SMF.",
-		Cause:         "DNN_NOT_SUPPORTED",
-		InvalidParams: nil,
-	}
-	InsufficientResourceSliceDnn = models.ProblemDetails{
-		Title:         "DNN Resource insufficient",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to insufficient resources for the specific slice and DNN.",
-		Cause:         "INSUFFICIENT_RESOURCES_SLICE_DNN",
-		InvalidParams: nil,
-	}
-	IpAllocError = models.ProblemDetails{
-		Title:         "IP Allocation Error",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to insufficient resources for the IP allocation.",
-		Cause:         "INSUFFICIENT_RESOURCES",
-		InvalidParams: nil,
-	}
-	SubscriptionDataFetchError = models.ProblemDetails{
-		Title:         "Subscription Data Fetch error",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in fetching subscription data.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	SubscriptionDataLenError = models.ProblemDetails{
-		Title:         "Subscription Data Fetch error",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to not receiving any subscription data.  ",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	UDMDiscoveryFailure = models.ProblemDetails{
-		Title:         "UDM Discovery Failure",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in UDM discovery.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	UPFDataPathError = models.ProblemDetails{
-		Title:         "UPF Data Path Failure",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in fetching UPF data path.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	PCFDiscoveryFailure = models.ProblemDetails{
-		Title:         "PCF Discovery Failure",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in PCF discovery.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	PCFPolicyCreateFailure = models.ProblemDetails{
-		Title:         "PCF Discovery Failure",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in creating PCF policy.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	AMFDiscoveryFailure = models.ProblemDetails{
-		Title:         "AMF Discovery Failure",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in AMF discovery .",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	ApplySMPolicyFailure = models.ProblemDetails{
-		Title:         "Apply SM Policy Error",
-		Status:        http.StatusInternalServerError,
-		Detail:        "The request cannot be provided due to failure in applying SM policy.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	PduSessionTypeNotSupported = models.ProblemDetails{
-		Title:         "PduSession Type Not Supported",
-		Status:        http.StatusForbidden,
-		Detail:        "Unstructured PDU Type is not Supported.",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
-	PDUSessionDoesNotExist = models.ProblemDetails{
-		Title:         "PduSession Does Not Exist",
-		Status:        http.StatusNotFound,
-		Detail:        "PDU Session Establishment Request Rejected as PDU Session Does Not Exist .",
-		Cause:         "REQUEST_REJECTED",
-		InvalidParams: nil,
-	}
+	N1SmError = NewExtProblemDetailsWithCause("Invalid N1 Message", http.StatusForbidden,
+		"N1 Message Error", string(models.CAUSE_REJECT_DUE_TO_N1_SM_ERROR))
+	DnnDeniedError = NewExtProblemDetailsWithCause("DNN Denied", http.StatusForbidden,
+		"The subscriber does not have the necessary subscription to access the DNN",
+		string(models.CAUSE_REL_DUE_TO_DNN_DENIED))
+	DnnNotSupported = NewExtProblemDetailsWithCause("DNN Not Supported", http.StatusForbidden,
+		"The DNN is not supported by the SMF.", string(models.CAUSE_REL_DUE_TO_DNN_NOT_SUPPORTED))
+	InsufficientResourceSliceDnn = NewExtProblemDetailsWithCause("DNN Resource insufficient", http.StatusInternalServerError,
+		"The request cannot be provided due to insufficient resources for the specific slice and DNN.",
+		string(models.CAUSE_REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE_DNN))
+	IpAllocError = NewExtProblemDetailsWithCause("IP Allocation Error", http.StatusInternalServerError,
+		"The request cannot be provided due to insufficient resources for the IP allocation.",
+		string(models.CAUSE_REL_DUE_TO_INSUFFICIENT_RESOURCES_SLICE))
+	SubscriptionDataFetchError = NewExtProblemDetailsWithCause("Subscription Data Fetch error", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in fetching subscription data.", utils.CauseRequestRejected)
+	SubscriptionDataLenError = NewExtProblemDetailsWithCause("Subscription Data Fetch error", http.StatusInternalServerError,
+		"The request cannot be provided due to not receiving any subscription data.  ", utils.CauseRequestRejected)
+	UDMDiscoveryFailure = NewExtProblemDetailsWithCause("UDM Discovery Failure", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in UDM discovery.", utils.CauseRequestRejected)
+	UPFDataPathError = NewExtProblemDetailsWithCause("UPF Data Path Failure", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in fetching UPF data path.", utils.CauseRequestRejected)
+	PCFDiscoveryFailure = NewExtProblemDetailsWithCause("PCF Discovery Failure", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in PCF discovery.", utils.CauseRequestRejected)
+	PCFPolicyCreateFailure = NewExtProblemDetailsWithCause("PCF Policy Create Failure", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in creating PCF policy.", utils.CauseRequestRejected)
+	AMFDiscoveryFailure = NewExtProblemDetailsWithCause("AMF Discovery Failure", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in AMF discovery.", utils.CauseRequestRejected)
+	ApplySMPolicyFailure = NewExtProblemDetailsWithCause("Apply SM Policy Error", http.StatusInternalServerError,
+		"The request cannot be provided due to failure in applying SM policy.", utils.CauseRequestRejected)
+	SMContextNotFound          = NewExtProblemDetailsNotFound("Resource Not Found", "SMContext Ref is not found")
+	PduSessionTypeNotSupported = NewExtProblemDetailsWithCause("PduSession Type Not Supported", http.StatusForbidden,
+		"Unstructured PDU Type is not Supported.", utils.CauseRequestRejected)
 )
 
-var ErrorType = map[string]*models.ProblemDetails{
-	"DnnDeniedError":                &DnnDeniedError,
-	"DnnNotSupported":               &DnnNotSupported,
-	"InsufficientResourceSliceDnn":  &InsufficientResourceSliceDnn,
-	"IpAllocError":                  &IpAllocError,
-	"SubscriptionDataFetchError":    &SubscriptionDataFetchError,
-	"SubscriptionDataLenError":      &SubscriptionDataLenError,
-	"UDMDiscoveryFailure":           &UDMDiscoveryFailure,
-	"UPFDataPathError":              &UPFDataPathError,
-	"PCFDiscoveryFailure":           &PCFDiscoveryFailure,
-	"PCFPolicyCreateFailure":        &PCFPolicyCreateFailure,
-	"ApplySMPolicyFailure":          &ApplySMPolicyFailure,
-	"AMFDiscoveryFailure":           &AMFDiscoveryFailure,
-	"PDUSessionTypeIPv4OnlyAllowed": &PduSessionTypeNotSupported,
-	"PDUSessionDoesNotExist":        &PDUSessionDoesNotExist,
+var ErrorType = map[string]models.ExtProblemDetails{
+	errKeyDnnDeniedError:            DnnDeniedError,
+	errKeyDnnNotSupported:           DnnNotSupported,
+	"InsufficientResourceSliceDnn":  InsufficientResourceSliceDnn,
+	"IpAllocError":                  IpAllocError,
+	"SubscriptionDataFetchError":    SubscriptionDataFetchError,
+	"SubscriptionDataLenError":      SubscriptionDataLenError,
+	"UDMDiscoveryFailure":           UDMDiscoveryFailure,
+	"UPFDataPathError":              UPFDataPathError,
+	"PCFDiscoveryFailure":           PCFDiscoveryFailure,
+	"PCFPolicyCreateFailure":        PCFPolicyCreateFailure,
+	"ApplySMPolicyFailure":          ApplySMPolicyFailure,
+	"AMFDiscoveryFailure":           AMFDiscoveryFailure,
+	"PDUSessionTypeIPv4OnlyAllowed": PduSessionTypeNotSupported,
+}
+
+// NewExtProblemDetails creates an ExtProblemDetails with basic fields
+func NewExtProblemDetails(title string, status int, detail string) models.ExtProblemDetails {
+	extProblemDetails := models.ExtProblemDetails{}
+	extProblemDetails.SetTitle(title)
+	extProblemDetails.SetStatus(int32(status))
+	extProblemDetails.SetDetail(detail)
+	return extProblemDetails
+}
+
+// NewExtProblemDetailsWithCause creates an ExtProblemDetails with cause
+func NewExtProblemDetailsWithCause(title string, status int, detail string, cause string) models.ExtProblemDetails {
+	extProblemDetails := models.ExtProblemDetails{}
+	extProblemDetails.SetTitle(title)
+	extProblemDetails.SetStatus(int32(status))
+	extProblemDetails.SetDetail(detail)
+	extProblemDetails.SetCause(cause)
+	return extProblemDetails
+}
+
+// NewExtProblemDetailsSystemFailure creates a system failure ExtProblemDetails
+func NewExtProblemDetailsSystemFailure() models.ExtProblemDetails {
+	extProblemDetails := models.ExtProblemDetails{}
+	extProblemDetails.SetStatus(int32(http.StatusInternalServerError))
+	extProblemDetails.SetCause(utils.CauseSystemFailure)
+	return extProblemDetails
+}
+
+// NewExtProblemDetailsNotFound creates a 404 ExtProblemDetails with a Type URI and the
+// CONTEXT_NOT_FOUND cause
+func NewExtProblemDetailsNotFound(problemType, title string) models.ExtProblemDetails {
+	extProblemDetails := models.ExtProblemDetails{}
+	extProblemDetails.SetType(problemType)
+	extProblemDetails.SetTitle(title)
+	extProblemDetails.SetStatus(int32(http.StatusNotFound))
+	extProblemDetails.SetCause(utils.CauseContextNotFound)
+	return extProblemDetails
 }
 
 var ErrorCause = map[string]uint8{
-	"DnnDeniedError":                nasMessage.Cause5GMMDNNNotSupportedOrNotSubscribedInTheSlice,
-	"DnnNotSupported":               nasMessage.Cause5GMMDNNNotSupportedOrNotSubscribedInTheSlice,
+	errKeyDnnDeniedError:            nasMessage.Cause5GSMMissingOrUnknownDNNInASlice,
+	errKeyDnnNotSupported:           nasMessage.Cause5GSMMissingOrUnknownDNNInASlice,
 	"InsufficientResourceSliceDnn":  nasMessage.Cause5GSMInsufficientResourcesForSpecificSliceAndDNN,
 	"IpAllocError":                  nasMessage.Cause5GSMInsufficientResources,
 	"SubscriptionDataFetchError":    nasMessage.Cause5GSMRequestRejectedUnspecified,
@@ -151,4 +122,9 @@ var ErrorCause = map[string]uint8{
 	"PDUSessionTypeIPv4OnlyAllowed": nasMessage.Cause5GSMPDUSessionTypeIPv4OnlyAllowed,
 	"InvalidPDUSessionIdentity":     nasMessage.Cause5GSMInvalidPDUSessionIdentity,
 	"PDUSessionDoesNotExist":        nasMessage.Cause5GSMPDUSessionDoesNotExist,
+	// Refusing a UE-requested PDU session modification. #32 is chosen over a generic rejection
+	// because TS 24.501 subclause 6.4.2.4.3 item a makes the UE back off on its own for #32 and
+	// #33 — with its configured SM Retry Timer, or 12 minutes by default — so the UE stops
+	// retransmitting until T3581 and then retrying. A generic cause leaves it retrying.
+	"ModificationNotSupported": nasMessage.Cause5GSMServiceOptionNotSupported,
 }

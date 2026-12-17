@@ -9,10 +9,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/omec-project/aper"
-	"github.com/omec-project/ngap/ngapType"
+	"github.com/omec-project/ngap/v2/aper"
+	"github.com/omec-project/ngap/v2/ngapType"
 	"github.com/omec-project/openapi/v2/models"
-	"github.com/omec-project/smf/logger"
 )
 
 func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) (err error) {
@@ -50,41 +49,7 @@ func HandlePDUSessionResourceSetupResponseTransfer(b []byte, ctx *SMContext) (er
 		}
 	}
 
-	ctx.UpCnxState = models.UpCnxState_ACTIVATED
-	return nil
-}
-
-func HandlePDUSessionResourceSetupUnsuccessfulTransfer(b []byte, ctx *SMContext) (err error) {
-	resourceSetupUnsuccessfulTransfer := ngapType.PDUSessionResourceSetupUnsuccessfulTransfer{}
-
-	err = aper.UnmarshalWithParams(b, &resourceSetupUnsuccessfulTransfer, "valueExt")
-	if err != nil {
-		return err
-	}
-
-	switch resourceSetupUnsuccessfulTransfer.Cause.Present {
-	case ngapType.CausePresentRadioNetwork:
-		logger.PduSessLog.Warnf("PDU Session Resource Setup Unsuccessful by RadioNetwork[%d]",
-			resourceSetupUnsuccessfulTransfer.Cause.RadioNetwork.Value)
-	case ngapType.CausePresentTransport:
-		logger.PduSessLog.Warnf("PDU Session Resource Setup Unsuccessful by Transport[%d]",
-			resourceSetupUnsuccessfulTransfer.Cause.Transport.Value)
-	case ngapType.CausePresentNas:
-		logger.PduSessLog.Warnf("PDU Session Resource Setup Unsuccessful by NAS[%d]",
-			resourceSetupUnsuccessfulTransfer.Cause.Nas.Value)
-	case ngapType.CausePresentProtocol:
-		logger.PduSessLog.Warnf("PDU Session Resource Setup Unsuccessful by Protocol[%d]",
-			resourceSetupUnsuccessfulTransfer.Cause.Protocol.Value)
-	case ngapType.CausePresentMisc:
-		logger.PduSessLog.Warnf("PDU Session Resource Setup Unsuccessful by Protocol[%d]",
-			resourceSetupUnsuccessfulTransfer.Cause.Misc.Value)
-	case ngapType.CausePresentChoiceExtensions:
-		logger.PduSessLog.Warnf("PDU Session Resource Setup Unsuccessful by Protocol[%v]",
-			resourceSetupUnsuccessfulTransfer.Cause.ChoiceExtensions)
-	}
-
-	ctx.UpCnxState = models.UpCnxState_ACTIVATING
-
+	ctx.UpCnxState = models.UPCNXSTATE_ACTIVATED
 	return nil
 }
 
@@ -162,40 +127,31 @@ func HandleHandoverRequestAcknowledgeTransfer(b []byte, ctx *SMContext) (err err
 	DLNGUUPTNLInformation := handoverRequestAcknowledgeTransfer.DLNGUUPTNLInformation
 	GTPTunnel := DLNGUUPTNLInformation.GTPTunnel
 
-	if len(GTPTunnel.GTPTEID.Value) != 4 {
-		return fmt.Errorf("invalid GTP TEID length: %d", len(GTPTunnel.GTPTEID.Value))
-	}
+	// GTPTEID.Value is constrained to exactly 4 bytes (sizeLB:4,sizeUB:4) by the APER
+	// schema, so a successful UnmarshalWithParams above guarantees the length.
 	teid := binary.BigEndian.Uint32(GTPTunnel.GTPTEID.Value)
 
 	for _, dataPath := range ctx.Tunnel.DataPathPool {
-		if !dataPath.Activated {
-			continue
-		}
-
-		ANUPF := dataPath.FirstDPNode
-		if ANUPF == nil {
-			continue
-		}
-
-		for _, DLPDR := range ANUPF.DownLinkTunnel.PDR {
-			if DLPDR.FAR == nil {
-				continue
+		if dataPath.Activated {
+			ANUPF := dataPath.FirstDPNode
+			for _, DLPDR := range ANUPF.DownLinkTunnel.PDR {
+				if DLPDR.FAR.ForwardingParameters == nil {
+					DLPDR.FAR.ForwardingParameters = &ForwardingParameters{
+						DestinationInterface: DestinationInterface{InterfaceValue: DestinationInterfaceAccess},
+						NetworkInstance:      []byte(ctx.Dnn),
+					}
+				}
+				if DLPDR.FAR.ForwardingParameters == nil {
+					DLPDR.FAR.ForwardingParameters = new(ForwardingParameters)
+				}
+				DLPDR.FAR.ForwardingParameters.OuterHeaderCreation = new(OuterHeaderCreation)
+				dlOuterHeaderCreation := DLPDR.FAR.ForwardingParameters.OuterHeaderCreation
+				dlOuterHeaderCreation.OuterHeaderCreationDescription = OuterHeaderCreationGtpUUdpIpv4
+				dlOuterHeaderCreation.Teid = teid
+				dlOuterHeaderCreation.Ipv4Address = GTPTunnel.TransportLayerAddress.Value.Bytes
+				DLPDR.FAR.State = RULE_UPDATE
 			}
-
-			if DLPDR.FAR.ForwardingParameters == nil {
-				DLPDR.FAR.ForwardingParameters = new(ForwardingParameters)
-			}
-
-			DLPDR.FAR.ForwardingParameters.OuterHeaderCreation = new(OuterHeaderCreation)
-
-			dlOuterHeaderCreation := DLPDR.FAR.ForwardingParameters.OuterHeaderCreation
-			dlOuterHeaderCreation.OuterHeaderCreationDescription = OuterHeaderCreationGtpUUdpIpv4
-			dlOuterHeaderCreation.Teid = teid
-			dlOuterHeaderCreation.Ipv4Address = GTPTunnel.TransportLayerAddress.Value.Bytes
-
-			DLPDR.FAR.State = RULE_UPDATE
 		}
 	}
-
 	return nil
 }

@@ -4,7 +4,10 @@
 
 package qos
 
-import "github.com/omec-project/openapi/v2/models"
+import (
+	"github.com/omec-project/openapi/v2/models"
+	"github.com/omec-project/smf/util"
+)
 
 // Define SMF Session-Rule/PccRule/Rule-Qos-Data
 type PolicyUpdate struct {
@@ -16,6 +19,12 @@ type PolicyUpdate struct {
 
 	// relevant SM Policy Decision from PCF
 	SmPolicyDecision *models.SmPolicyDecision
+
+	// Corrective marks an update produced by RemoveFlows rather than by the PCF: the realignment
+	// that follows a partial rejection, withdrawing the flows the radio refused. The flows it
+	// deletes were never established at the radio, so unlike an ordinary deletion it has nothing
+	// to ask the radio to release.
+	Corrective bool
 }
 
 type SmCtxtPolicyData struct {
@@ -65,28 +74,92 @@ func (obj *SmCtxtPolicyData) Initialize() {
 	obj.SmCtxtTCData.TrafficControlData = make(map[string]*models.TrafficControlData)
 }
 
+// ChangesNothing reports whether the update, computed against the committed policy, leaves
+// everything the UE, the radio and the user plane carry as it is: no PCC rule, QoS flow, traffic
+// control or condition data added, modified or deleted, no session rule added or deleted, and no
+// change to the session rule in force.
+//
+// A PCF can repeat what the session already has. The IMS AF does it on every re-authorization of a
+// call, re-sending the voice PCC rule and its QoS data unchanged. Before an acknowledged
+// modification was committed, every repeat compared against the establishment's policy and came out
+// as an addition; once committed, it comes out as nothing, and a Modification Command built from it
+// carries nothing the UE can apply.
+//
+// Session rules repeated unchanged land in mod (GetSessionRulesUpdate does not compare them), so
+// for those only a change to the active rule counts, as it is the only one the UE is told about.
+func (u *PolicyUpdate) ChangesNothing() bool {
+	if u == nil {
+		return true
+	}
+
+	if p := u.PccRuleUpdate; p != nil && len(p.add)+len(p.mod)+len(p.del) > 0 {
+		return false
+	}
+
+	if q := u.QosFlowUpdate; q != nil && len(q.add)+len(q.mod)+len(q.del) > 0 {
+		return false
+	}
+
+	if s := u.SessRuleUpdate; s != nil && (len(s.add)+len(s.del) > 0 || s.ActiveSessRule != nil) {
+		return false
+	}
+
+	if t := u.TCUpdate; t != nil && len(t.add)+len(t.mod)+len(t.del) > 0 {
+		return false
+	}
+
+	if c := u.CondDataUpdate; c != nil && len(c.add)+len(c.mod)+len(c.del) > 0 {
+		return false
+	}
+
+	return true
+}
+
 func BuildSmPolicyUpdate(smCtxtPolData *SmCtxtPolicyData, smPolicyDecision *models.SmPolicyDecision) *PolicyUpdate {
 	update := &PolicyUpdate{}
 
 	// Keep copy of SmPolicyDecision received from PCF
 	update.SmPolicyDecision = smPolicyDecision
 
+	normalizeSessionAmbrRates(smPolicyDecision)
+
 	// Qos Flows update
-	update.QosFlowUpdate = GetQosFlowDescUpdate(smPolicyDecision.QosDecs, smCtxtPolData.SmCtxtQosData.QosData)
+	update.QosFlowUpdate = GetQosFlowDescUpdate(smPolicyDecision.GetQosDecs(), smCtxtPolData.SmCtxtQosData.QosData)
 
 	// Pcc Rules update
-	update.PccRuleUpdate = GetPccRulesUpdate(smPolicyDecision.PccRules, smCtxtPolData.SmCtxtPccRules.PccRules)
+	update.PccRuleUpdate = GetPccRulesUpdate(smPolicyDecision.GetPccRules(), smCtxtPolData.SmCtxtPccRules.PccRules)
 
 	// Session Rules update
-	update.SessRuleUpdate = GetSessionRulesUpdate(smPolicyDecision.SessRules, smCtxtPolData.SmCtxtSessionRules.SessionRules)
+	update.SessRuleUpdate = GetSessionRulesUpdate(smPolicyDecision.GetSessRules(),
+		smCtxtPolData.SmCtxtSessionRules.SessionRules, smCtxtPolData.SmCtxtSessionRules.ActiveRuleName)
 
 	// Traffic Control Data update
-	update.TCUpdate = GetTrafficControlUpdate(smPolicyDecision.TraffContDecs, smCtxtPolData.SmCtxtTCData.TrafficControlData)
+	update.TCUpdate = GetTrafficControlUpdate(smPolicyDecision.GetTraffContDecs(), smCtxtPolData.SmCtxtTCData.TrafficControlData)
 
 	// Condition Data update
-	update.CondDataUpdate = GetConditionDataUpdate(smPolicyDecision.Conds, smCtxtPolData.SmCtxtCondData.CondData)
+	update.CondDataUpdate = GetConditionDataUpdate(smPolicyDecision.GetConds(), smCtxtPolData.SmCtxtCondData.CondData)
 
 	return update
+}
+
+// normalizeSessionAmbrRates canonicalizes the session AMBR on every decided session rule, in
+// place, before anything downstream reads it.
+//
+// The session AMBR reaches three converters as one raw string: the gNB's (sessionAmbrToBps), the
+// user plane's (util.BitRateTokbps) and the UE's (sessionAmbrForNas). They agree on most
+// spellings, but not on a double space or a lowercase unit -- one reads a rate the others read as
+// zero, which is a live mismatch between what the radio enforces and what the user plane does.
+// Normalizing separately in each converter would only move the mismatch around; done once here,
+// every reader of this decision sees the same canonical string.
+func normalizeSessionAmbrRates(smPolicyDecision *models.SmPolicyDecision) {
+	for _, rule := range smPolicyDecision.GetSessRules() {
+		// A null entry is a deletion, which has no rate to normalize.
+		if rule == nil || !rule.HasAuthSessAmbr() {
+			continue
+		}
+		rule.AuthSessAmbr.Uplink = util.NormalizeBitRate(rule.AuthSessAmbr.Uplink)
+		rule.AuthSessAmbr.Downlink = util.NormalizeBitRate(rule.AuthSessAmbr.Downlink)
+	}
 }
 
 func CommitSmPolicyDecision(smCtxtPolData *SmCtxtPolicyData, smPolicyUpdate *PolicyUpdate) error {

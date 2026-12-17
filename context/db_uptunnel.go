@@ -5,13 +5,14 @@
 package context
 
 import (
-	"encoding/json"
 	"net"
+	"time"
 
+	gojson "github.com/goccy/go-json"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/util/idgenerator"
 	"github.com/omec-project/util/mongoapi"
-	"go.mongodb.org/mongo-driver/bson"
+	"go.mongodb.org/mongo-driver/v2/bson"
 )
 
 // DataPathPoolInDB type DataPathPoolInDB map[int64]DataPathInDB
@@ -62,6 +63,10 @@ type PFCPSessionContextInDB struct {
 	LocalSEID  string
 	RemoteSEID string
 	NodeID     NodeID
+	// AcknowledgedAtRecovery is kept so that a later start of the SMF can tell whether the node
+	// that acknowledged the session is still the incarnation running. Zero in a document stored
+	// before it was kept.
+	AcknowledgedAtRecovery time.Time
 }
 
 type PFCPContextInDB map[string]PFCPSessionContextInDB
@@ -98,7 +103,7 @@ func RecoverTunnel(tunnelInfo *TunnelInfo) (tunnel *GTPTunnel) {
 		var nilValNode *DataPathNode = nil
 		empty_nodeID := &NodeIDInDB{}
 
-		if (tunnelInfo.DataPathNodeUPFNodeID.NodeIdType == empty_nodeID.NodeIdType) && (testEq(tunnelInfo.DataPathNodeUPFNodeID.NodeIdValue, empty_nodeID.NodeIdValue)) {
+		if (tunnelInfo.DataPathNodeUPFNodeID.NodeIdType == empty_nodeID.NodeIdType) && testEq(tunnelInfo.DataPathNodeUPFNodeID.NodeIdValue, empty_nodeID.NodeIdValue) {
 			endPoint := nilValNode
 			tunnel.SrcEndPoint = endPoint
 		} else {
@@ -143,18 +148,14 @@ func RecoverFirstDPNode(nodeIDInDB NodeIDInDB) (dataPathNode *DataPathNode) {
 }
 
 func ToBsonMNodeInDB(data *DataPathNodeInDB) (ret bson.M) {
-	// Marshal data into json format
-	tmp, err := json.Marshal(data)
+	tmp, err := gojson.Marshal(data)
 	if err != nil {
-		logger.DataRepoLog.Errorf("ToBsonMNodeInDB marshall error: %v", err)
+		logger.DataRepoLog.Errorf("ToBsonMNodeInDB marshal error: %v", err)
+		return
 	}
-
-	// unmarshal data into bson format
-	err = json.Unmarshal(tmp, &ret)
-	if err != nil {
-		logger.DataRepoLog.Errorf("ToBsonMNodeInDB unmarshall error: %v", err)
+	if err = gojson.Unmarshal(tmp, &ret); err != nil {
+		logger.DataRepoLog.Errorf("ToBsonMNodeInDB unmarshal error: %v", err)
 	}
-
 	return
 }
 
@@ -194,9 +195,9 @@ func GetNodeInDBFromDB(nodeIDInDB NodeIDInDB) (dataPathNodeInDB *DataPathNodeInD
 	logger.CtxLog.Infoln("GetNodeInDBFromDB, smf state json:", result)
 	logger.CtxLog.Infoln("GetNodeInDBFromDB, smf dataPathNodeInDB:", dataPathNodeInDB)
 
-	err := json.Unmarshal(mapToByte(result), dataPathNodeInDB)
+	err := gojson.Unmarshal(mapToByte(result), dataPathNodeInDB)
 	if err != nil {
-		logger.DataRepoLog.Errorf("GetNodeInDBFromDB unmarshall error: %v", err)
+		logger.DataRepoLog.Errorf("GetNodeInDBFromDB unmarshal error: %v", err)
 		return nil
 	}
 	return dataPathNodeInDB
