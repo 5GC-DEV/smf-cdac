@@ -24,6 +24,7 @@ import (
 	"github.com/5GC-DEV/openapi-cdac/models"
 	nrfCache "github.com/5GC-DEV/openapi-cdac/nrfcache"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/google/uuid"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
@@ -220,6 +221,7 @@ func NewSMContext(identifier string, pduSessID int32) (smContext *SMContext) {
 	smContextActive := incSMContextActive()
 	metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
 	metrics.IncrementNoOfSessions(string(svcmsgtypes.CreateSmContext), "success")
+	metrics.IncrementNoOfSessionsTotal()
 
 	// initialise log tags
 	smContext.initLogTags()
@@ -286,11 +288,13 @@ func (smContext *SMContext) ChangeState(nextState SMContextState) {
 		}
 	}
 
-	// log state transition at the end
+	// Log the transition before updating the state.
 	smContext.SubCtxLog.Infof("Context state change: current state [%v] → next state [%v]",
 		smContext.SMContextState.String(), nextState.String())
 
 	smContext.SMContextState = nextState
+	// Export the updated state directly from the SMF Prometheus endpoint.
+	smContext.PublishSmCtxtInfo()
 }
 
 // *** add unit test ***//
@@ -409,6 +413,7 @@ func RemoveSMContext(ref string) {
 	smContextActive := decSMContextActive()
 	metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
 	metrics.IncrementSessReleaseStats(string(svcmsgtypes.NsmfPDUSessionRelease), "Out", "")
+	metrics.IncrementSessReleaseStatsTotal()
 	if factory.SmfConfig.Configuration.EnableDbStore {
 		DeleteSmContextInDBByRef(smContext.Ref)
 	}
@@ -508,6 +513,7 @@ func (smContext *SMContext) PCFSelection() error {
 			SearchNFInstances(context.TODO(), models.NfType_PCF, models.NfType_SMF, &localVarOptionals)
 		if err != nil {
 			metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", "Failure", err.Error())
+			metrics.IncrementSvcNrfMsgStatsTotal()
 			return err
 		}
 		defer func() {
@@ -519,12 +525,14 @@ func (smContext *SMContext) PCFSelection() error {
 		if res != nil {
 			if status := res.StatusCode; status != http.StatusOK {
 				metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", "Failure", "")
+				metrics.IncrementSvcNrfMsgStatsTotal()
 				logger.CtxLog.Warnf("NFDiscovery PCF return status: %d", status)
 			}
 		}
 
 		// Select PCF from available PCF
 		metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", http.StatusText(res.StatusCode), "")
+		metrics.IncrementSvcNrfMsgStatsTotal()
 	}
 
 	smContext.SelectedPCFProfile = rep.NfInstances[0]
@@ -791,4 +799,81 @@ func (smContext *SMContext) CommitSmPolicyDecision(status bool) error {
 	// Notify PCF of failure ?
 	// TODO
 	return nil
+}
+
+func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
+	if smContext.SMContextState != SmStateActive || smContext.Tunnel == nil {
+		return "", ""
+	}
+	// A single-path tunnel can already have the UPF at map key 1.
+	dataPath := smContext.Tunnel.DataPathPool[1]
+	if dataPath == nil {
+		return "", ""
+	}
+	dpNode := dataPath.FirstDPNode
+	if dpNode == nil || dpNode.UPF == nil {
+		return "", ""
+	}
+
+	// Set UPF FQDN name if provided else IP-address.
+	if dpNode.UPF.NodeID.NodeIdType == NodeIdTypeFqdn {
+		name = strings.Split(string(dpNode.UPF.NodeID.NodeIdValue), ".")[0]
+		ip = dpNode.UPF.NodeID.ResolveNodeIdToIp().String()
+	} else {
+		name = dpNode.UPF.GetUPFIP()
+		ip = name
+	}
+	return name, ip
+}
+
+// PublishSmCtxtInfo updates SMF-owned live subscriber and session metrics.
+func (smContext *SMContext) PublishSmCtxtInfo() {
+	var op mi.SubscriberOp
+	var subscriber mi.CoreSubscriber
+
+	subscriber.Imsi = smContext.Supi
+	if smContext.PDUAddress != nil && smContext.PDUAddress.Ip != nil {
+		subscriber.IPAddress = smContext.PDUAddress.Ip.String()
+	}
+	subscriber.SmfSubState, op = mapPduSessStateToMetricStateAndOp(smContext.SMContextState)
+	if smContext.Snssai != nil {
+		subscriber.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
+	}
+	subscriber.Dnn = smContext.Dnn
+	subscriber.UpfName, subscriber.UpfAddr = smContext.getSmCtxtUpf()
+	subscriber.SmfIp = SMF_Self().PodIp
+
+	metrics.UpdateLiveSubscriber(
+		smContext.Ref, subscriber.Imsi, subscriber.IPAddress, subscriber.SmfSubState,
+		subscriber.SmfIp, subscriber.Dnn, subscriber.Slice, subscriber.UpfName, subscriber.UpfAddr,
+		op == mi.SubsOpDel,
+	)
+}
+
+func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.SubscriberOp) {
+	switch state {
+	case SmStateInit:
+		// The FSM returns to Init after release. Do not recreate the session.
+		return IDLE, mi.SubsOpDel
+	case SmStateActivePending:
+		return IDLE, mi.SubsOpMod
+	case SmStateActive:
+		return CONNECTED, mi.SubsOpMod
+	case SmStateInActivePending:
+		return IDLE, mi.SubsOpMod
+	case SmStateModify:
+		return CONNECTED, mi.SubsOpMod
+	case SmStatePfcpCreatePending:
+		return IDLE, mi.SubsOpMod
+	case SmStatePfcpModify:
+		return CONNECTED, mi.SubsOpMod
+	case SmStatePfcpRelease:
+		return DISCONNECTED, mi.SubsOpDel
+	case SmStateRelease:
+		return DISCONNECTED, mi.SubsOpDel
+	case SmStateN1N2TransferPending:
+		return IDLE, mi.SubsOpMod
+	default:
+		return "unknown", mi.SubsOpDel
+	}
 }
