@@ -7,9 +7,9 @@ import (
 	"net"
 	"testing"
 
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
 	"github.com/5GC-DEV/ngap-cdac/v2/aper"
 	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
-	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/qos"
 	"go.uber.org/zap"

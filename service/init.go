@@ -18,10 +18,10 @@ import (
 	"syscall"
 	"time"
 
+	nasLogger "github.com/5GC-DEV/nas-cdac/v2/logger"
 	ngapLogger "github.com/5GC-DEV/ngap-cdac/v2/logger"
 	"github.com/5GC-DEV/util-cdac/http2_util"
 	utilLogger "github.com/5GC-DEV/util-cdac/logger"
-	nasLogger "github.com/omec-project/nas/v2/logger"
 	openapiLogger "github.com/omec-project/openapi/v2/logger"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/openapi/v2/nfConfigApi"

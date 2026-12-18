@@ -16,9 +16,9 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/5GC-DEV/nas-cdac/v2"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	"github.com/omec-project/nas/v2"
-	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
 	smf_context "github.com/omec-project/smf/context"

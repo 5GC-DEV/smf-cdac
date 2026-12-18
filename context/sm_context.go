@@ -17,10 +17,10 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/google/uuid"
-	"github.com/omec-project/nas/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/Namf_Communication"
 	"github.com/omec-project/openapi/v2/Nnrf_NFDiscovery"
 	"github.com/omec-project/openapi/v2/Npcf_SMPolicyControl"

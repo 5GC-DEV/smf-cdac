@@ -10,7 +10,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/omec-project/nas/v2/nasMessage"
+	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
 	"github.com/omec-project/openapi/v2/models"
 	smf_context "github.com/omec-project/smf/context"
 )

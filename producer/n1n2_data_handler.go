@@ -13,8 +13,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/5GC-DEV/nas-cdac/v2"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	"github.com/omec-project/nas/v2"
 	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
 	"github.com/omec-project/smf/context"
@@ -273,7 +273,7 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			collision := smContext.NwModificationPending && pduSessIDModReq == sessionID
 			if collision {
 				// Sub-item i would have the URSP rule enforcement reports IE consumed before
-				// ignoring the rest. github.com/omec-project/nas/v2 does not decode that IE — the
+				// ignoring the rest. github.com/5GC-DEV/nas-cdac/v2 does not decode that IE — the
 				// message struct has no field for it — so no report can reach this point and
 				// sub-item ii is the whole of the reachable behaviour.
 				smContext.SubPduSessLog.Infof(
