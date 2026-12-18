@@ -59,6 +59,7 @@ func TestRun(t *testing.T) {
 		IP:   net.ParseIP("127.0.0.1"),
 		Port: 1234,
 	}
+	// Wait for dispatch to finish before closing the test socket.
 	received := make(chan struct{}, 1)
 	udp.Run(func(msg *udp.Message) {
 		if msg.PfcpMessage != nil && msg.PfcpMessage.MessageType() == message.MsgTypeHeartbeatRequest {

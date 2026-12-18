@@ -458,5 +458,6 @@ func SetUpfInactive(nodeID context.NodeID) {
 
 	upf.UPFStatus = context.NotAssociated
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
+	// Reflect adapter disconnects in the same UPF gauge as native PFCP.
 	metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), false)
 }

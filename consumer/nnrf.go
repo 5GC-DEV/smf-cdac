@@ -62,6 +62,7 @@ func SendNFRegistration() (*models.NfProfile, error) {
 		NFManagementClient.
 		NFInstanceIDDocumentApi.
 		RegisterNFInstance(context.TODO(), smf_context.SMF_Self().NfInstanceID, profile)
+	// SMO counts NRF requests and responses separately, including failures.
 	metrics.IncrementSvcNrfMsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFRegister), "Out", "", "")
 	metrics.IncrementSvcNrfMsgStatsTotal()
 

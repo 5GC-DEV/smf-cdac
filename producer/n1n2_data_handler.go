@@ -271,6 +271,7 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 		n2Buf, err := context.BuildPDUSessionResourceSetupRequestTransfer(smContext)
 		if err != nil {
 			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSession Resource Setup Request Transfer Error(%s)", err.Error())
+			// Include local N2 encoding errors in the resource setup failure total.
 			metrics.IncrementResSetupFailureStats(smf_context.SMF_Self().NfInstanceID, smContext.Supi, string(smContext.PDUSessionID), smContext.Dnn)
 			metrics.IncrementResSetupFailureStatsTotal()
 		}

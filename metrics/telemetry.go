@@ -52,8 +52,7 @@ type SmfStats struct {
 
 var smfStats *SmfStats
 
-// liveSubscriber stores the current labels for one SM context. Using the SM
-// context reference as the key keeps multiple PDU sessions for one SUPI distinct.
+// liveSubscriber tracks each PDU session separately, even when several share a SUPI.
 type liveSubscriber struct {
 	imsi, ip, state, smfIP, dnn, slice, upf, upfAddr string
 }
@@ -70,6 +69,7 @@ var (
 
 func initSmfStats() *SmfStats {
 	return &SmfStats{
+		// SMO uses the detailed series for breakdowns and smf_*_total for dashboard totals.
 		n11Msg: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "n11_messages",
 			Help: "N11 interface counters",
@@ -348,7 +348,7 @@ func IncrementSvcUdmMsgStats(smfID, msgType, direction, result, reason string) {
 	smfStats.svcUdmMsg.WithLabelValues(smfID, msgType, direction, result, reason).Inc()
 }
 
-// SetSessStats maintains Session level stats
+// SetSessStats preserves the per-node gauge used by the SMO active sessions card.
 func SetSessStats(nodeId string, count uint64) {
 	smfStats.sessions.WithLabelValues(nodeId).Set(float64(count))
 }
@@ -418,7 +418,7 @@ func SetNfStatus(nfName, nfType string, connected bool) {
 	smfStats.nfStatus.WithLabelValues(nfName, nfType).Set(value)
 }
 
-// IncrementSmfSvcStats exposes service-message counters directly from SMF.
+// IncrementSmfSvcStats counts PDU messages directly in SMF, replacing metricfunc aggregation.
 func IncrementSmfSvcStats(smfID, msgType string) {
 	smfStats.smfSvcStats.WithLabelValues(smfID, msgType).Inc()
 }
@@ -461,56 +461,59 @@ func DeleteUESessionIP(ueid, ueip string) {
 	smfStats.ue_session_ip_info.DeleteLabelValues(ueid, ueip)
 }
 
-// IncrementNoOfSessReqTotal increments total session requets stats
+// Update SMO totals alongside the corresponding detailed counters at each call site.
+
+// IncrementNoOfSessReqTotal counts PDU session requests.
 func IncrementNoOfSessReqTotal() {
 	smfStats.sessRequestTotal.Inc()
 }
 
-// IncrementNoOfSessionsTotal increments total session creation stats
+// IncrementNoOfSessionsTotal counts SM context creations.
 func IncrementNoOfSessionsTotal() {
 	smfStats.sessStatsTotal.Inc()
 }
 
-// IncrementSessFailureStatsTotal increments total session failure stats
+// IncrementSessFailureStatsTotal counts session failures.
 func IncrementSessFailureStatsTotal() {
 	smfStats.sessFailureTotal.Inc()
 }
 
-// IncrementSessReleaseStatsTotal increments total session release stats
+// IncrementSessReleaseStatsTotal counts session releases.
 func IncrementSessReleaseStatsTotal() {
 	smfStats.sessReleaseTotal.Inc()
 }
 
-// IncrementResSetupFailureStatsTotal increments total resource setup failures stats
+// IncrementResSetupFailureStatsTotal counts resource setup failures.
 func IncrementResSetupFailureStatsTotal() {
 	smfStats.resSetupFailureTotal.Inc()
 }
 
-// IncrementN11MsgStatsTotal increments total N11 interface counters stats
+// IncrementN11MsgStatsTotal counts N11 messages.
 func IncrementN11MsgStatsTotal() {
 	smfStats.n11MsgTotal.Inc()
 }
 
-// IncrementSvcNrfMsgStatstotal increments total NRF service counters stats
+// IncrementSvcNrfMsgStatsTotal counts NRF messages.
 func IncrementSvcNrfMsgStatsTotal() {
 	smfStats.svcNrfMsgTotal.Inc()
 }
 
-// IncrementSvcPcfMsgStatsTotal increments total PCF service counters stats
+// IncrementSvcPcfMsgStatsTotal counts PCF messages.
 func IncrementSvcPcfMsgStatsTotal() {
 	smfStats.svcPcfMsgTotal.Inc()
 }
 
-// IncrementSvcUdmMsgStatsTotal increments total UDM service counters stats
+// IncrementSvcUdmMsgStatsTotal counts UDM messages.
 func IncrementSvcUdmMsgStatsTotal() {
 	smfStats.svcUdmMsgTotal.Inc()
 }
 
-// IncrementN4MsgStatsTotal increments total N4 interface counters stats
+// IncrementN4MsgStatsTotal counts N4 messages.
 func IncrementN4MsgStatsTotal() {
 	smfStats.n4MsgTotal.Inc()
 }
 
+// InitStats lets SMO display zero before the first event arrives.
 func InitStats(smfID string) {
 	smfStats.n11Msg.WithLabelValues(smfID, "", "In", "", "").Add(0)
 	smfStats.n4Msg.WithLabelValues(smfID, "", "In", "", "").Add(0)

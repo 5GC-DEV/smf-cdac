@@ -91,6 +91,7 @@ func EmptyEventHandler(event SmEvent, eventData *SmEventData) (smf_context.SMCon
 }
 
 func HandleStateInitEventPduSessCreate(event SmEvent, eventData *SmEventData) (smf_context.SMContextState, error) {
+	// This outcome covers SM context creation. PFCP setup follows separately.
 	if err := producer.HandlePDUSessionSMContextCreate(eventData.Txn); err != nil {
 		stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_create_rsp_failure.String())
 		return smf_context.SmStateInit, fmt.Errorf("pdu session create: %v", err)

@@ -37,6 +37,7 @@ func HTTPPostSmContexts(c *gin.Context) {
 	var request models.PostSmContextsRequest
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.CreateSmContext), "In", "", "")
 	stats.IncrementN11MsgStatsTotal()
+	// Count requests at ingress and record their outcomes in the FSM.
 	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_create_req.String())
 
 	request.JsonData = new(models.SmContextCreateData)

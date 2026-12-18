@@ -135,6 +135,7 @@ func TestSMOCounters(t *testing.T) {
 			t.Errorf("%s: present=%t value=%v want=%v", name, ok, v, 5*want)
 		}
 	}
+	// Verify SMO sees zeros before traffic and one increment per event.
 	check(0)
 	for _, inc := range []func(string, string, string, string, string){IncrementN11MsgStats, IncrementN4MsgStats, IncrementSvcNrfMsgStats, IncrementSvcPcfMsgStats, IncrementSvcUdmMsgStats} {
 		inc("node", "request", "In", "", "")

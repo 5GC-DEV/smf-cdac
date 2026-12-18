@@ -41,6 +41,7 @@ func HTTPReleaseSmContext(c *gin.Context) {
 	logger.PduSessLog.Infoln("receive Release SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.ReleaseSmContext), "In", "", "")
 	stats.IncrementN11MsgStatsTotal()
+	// Count release requests before validation so rejected requests remain visible.
 	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_release_req.String())
 
 	var request models.ReleaseSmContextRequest

@@ -95,6 +95,7 @@ func HandlePDUSessionSMContextCreate(eventData interface{}) error {
 		txn.Rsp = formContextCreateErrRsp(http.StatusForbidden, &Nsmf_PDUSession.N1SmError, nil)
 		return fmt.Errorf("GsmMsgDecodeError")
 	}
+	// Track requests separately from successful SM context creations.
 	metrics.IncrementNoOfSessReq(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.CreateSmContext), "success")
 	metrics.IncrementNoOfSessReqTotal()
 	createData := request.JsonData

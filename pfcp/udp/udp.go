@@ -74,6 +74,7 @@ func Run(Dispatch func(*Message)) {
 		for {
 			remoteAddr, pfcpMessage, eventData, err := server.readPfcpMessage()
 			if err != nil {
+				// Retrying a closed socket would loop indefinitely during shutdown.
 				if errors.Is(err, net.ErrClosed) {
 					return
 				}

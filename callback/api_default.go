@@ -113,6 +113,7 @@ func SmPolicyControlTerminationRequestNotification(c *gin.Context) {
 
 func N1N2FailureNotification(c *gin.Context) {
 	logger.PduSessLog.Info("receive N1N2 Failure Notification")
+	// Include the failure notification and its acknowledgement in the N11 total.
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.N1N2MessageTransferFailureNotification), "In", "", "")
 	stats.IncrementN11MsgStatsTotal()
 

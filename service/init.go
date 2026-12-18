@@ -327,6 +327,7 @@ func (smf *SMF) Start() {
 
 	// Init SMF Context ONCE
 	smfCtxt := context.InitSmfContext(&factory.SmfConfig)
+	// Seed zero counters once the SMF instance ID is available.
 	metrics.InitStats(smfCtxt.NfInstanceID)
 
 	// Setup SMF Collection

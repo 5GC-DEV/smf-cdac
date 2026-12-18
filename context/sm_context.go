@@ -805,6 +805,7 @@ func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
 	if smContext.SMContextState != SmStateActive || smContext.Tunnel == nil {
 		return "", ""
 	}
+	// A single-path tunnel can already have the UPF at map key 1.
 	dataPath := smContext.Tunnel.DataPathPool[1]
 	if dataPath == nil {
 		return "", ""

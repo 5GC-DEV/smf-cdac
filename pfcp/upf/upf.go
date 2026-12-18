@@ -43,6 +43,7 @@ func InitPfcpHeartbeatRequest(userplane *context.UserPlaneInformation) {
 			} else if nHB == maxHeartbeatRetry {
 				logger.PfcpLog.Errorf("pfcp heartbeat failure for UPF: [%v]", upf.NodeID)
 				heartbeatRequest := pfcp_message.HeartbeatRequest{}
+				// Record heartbeat timeouts here because no response reaches the dispatcher.
 				metrics.IncrementN4MsgStats(context.SMF_Self().NfInstanceID, heartbeatRequest.MessageTypeName(), "Out", "Failure", "Timeout")
 				metrics.IncrementN4MsgStatsTotal()
 				upf.UPF.UpfLock.Lock()
