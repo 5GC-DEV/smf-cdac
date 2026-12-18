@@ -106,7 +106,6 @@ func HandlePfcpHeartbeatResponse(msg *udp.Message) {
 	}
 
 	// A heartbeat response indicates reachability even when reassociation is needed.
-	// Update UPF status directly in the SMF Prometheus metrics.
 	metrics.SetNfStatus(string(upf.NodeID.NodeIdValue), string(mi.NfTypeUPF), true)
 
 	upf.NHeartBeat = 0 // reset Heartbeat attempt to 0
