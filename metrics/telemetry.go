@@ -25,7 +25,6 @@ type SmfStats struct {
 	coreSubscriber       *prometheus.GaugeVec
 	nfStatus             *prometheus.GaugeVec
 	smfSvcStats          *prometheus.CounterVec
-	sessionsTotal        *prometheus.GaugeVec
 	n11Msg               *prometheus.CounterVec
 	n11MsgTotal          prometheus.Counter
 	n4Msg                *prometheus.CounterVec
@@ -106,11 +105,6 @@ func initSmfStats() *SmfStats {
 			Name: "smf_pdu_sessions_by_group",
 			Help: "Number of SMF PDU sessions grouped by SMF, slice, DNN and UPF",
 		}, []string{"smf_ip", "slice", "dnn", "upf"}),
-
-		sessionsTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "smf_pdu_sessions_total",
-			Help: "Total number of SM contexts currently in the SMF, by instance",
-		}, []string{"node_id"}),
 
 		coreSubscriber: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "core_subscriber",
@@ -216,9 +210,6 @@ func initSmfStats() *SmfStats {
 
 func (ps *SmfStats) register() error {
 	if err := prometheus.Register(ps.sessionGroups); err != nil {
-		return err
-	}
-	if err := prometheus.Register(ps.sessionsTotal); err != nil {
 		return err
 	}
 	if err := prometheus.Register(ps.coreSubscriber); err != nil {
@@ -360,7 +351,6 @@ func IncrementSvcUdmMsgStats(smfID, msgType, direction, result, reason string) {
 // SetSessStats maintains Session level stats
 func SetSessStats(nodeId string, count uint64) {
 	smfStats.sessions.WithLabelValues(nodeId).Set(float64(count))
-	smfStats.sessionsTotal.WithLabelValues(nodeId).Set(float64(count))
 }
 
 // UpdateLiveSubscriber maintains the SMF-owned live subscriber series and the

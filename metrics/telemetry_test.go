@@ -112,7 +112,7 @@ func TestSMOCounters(t *testing.T) {
 		for _, family := range families {
 			name := family.GetName()
 			for _, sample := range family.Metric {
-				if name == "smf_pdu_sessions" || name == "smf_pdu_sessions_total" {
+				if name == "smf_pdu_sessions" {
 					if len(sample.Label) != 1 || sample.Label[0].GetName() != "node_id" || sample.Label[0].GetValue() != "node" {
 						t.Errorf("unexpected session labels: %v", sample.Label)
 					}
@@ -130,10 +130,9 @@ func TestSMOCounters(t *testing.T) {
 				t.Errorf("%s: present=%t value=%v want=%v", name, ok, v, want)
 			}
 		}
-		for _, name := range []string{"smf_pdu_sessions", "smf_pdu_sessions_total"} {
-			if v, ok := values[name]; !ok || v != 5*want {
-				t.Errorf("%s: present=%t value=%v want=%v", name, ok, v, 5*want)
-			}
+		const name = "smf_pdu_sessions"
+		if v, ok := values[name]; !ok || v != 5*want {
+			t.Errorf("%s: present=%t value=%v want=%v", name, ok, v, 5*want)
 		}
 	}
 	check(0)
