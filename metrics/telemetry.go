@@ -10,6 +10,7 @@
 package metrics
 
 import (
+	"net"
 	"net/http"
 	"sync"
 
@@ -209,10 +210,22 @@ func init() {
 	}
 }
 
+// Keep the metrics endpoint independent of the profiling server.
+func metricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	return mux
+}
+
 // InitMetrics initialises SMF stats
 func InitMetrics() {
-	http.Handle("/metrics", promhttp.Handler())
-	err := http.ListenAndServe(":9089", nil)
+	listener, err := net.Listen("tcp", ":9089")
+	if err != nil {
+		logger.InitLog.Fatalf("failed to bind SMF metrics port 9089: %v", err)
+		return
+	}
+	logger.InitLog.Infof("SMF Prometheus metrics listening on %s/metrics", listener.Addr())
+	err = http.Serve(listener, metricsHandler())
 	if err != nil {
 		logger.InitLog.Fatalf("failed to start metrics server: %v", err)
 	}

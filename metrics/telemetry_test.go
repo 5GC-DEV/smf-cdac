@@ -5,6 +5,8 @@
 package metrics
 
 import (
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	mi "github.com/5GC-DEV/util-cdac/metricinfo"
@@ -66,4 +68,17 @@ func TestDirectMetrics(t *testing.T) {
 	update("b", true)
 	check("core_subscriber", 0, 0)
 	check("smf_pdu_sessions", 1, 0)
+}
+
+func TestMetricsHTTP(t *testing.T) {
+	const id = "scrape-test"
+	const msg = "smf_pdu_sess_create_req"
+	defer smfStats.smfSvcStats.DeleteLabelValues(id, msg)
+	IncrementSmfSvcStats(id, msg)
+	response := httptest.NewRecorder()
+	metricsHandler().ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
+	const want = `smf_svc_stats{msgtype="smf_pdu_sess_create_req",smfid="scrape-test"} 1`
+	if response.Code != 200 || !strings.Contains(response.Body.String(), want) {
+		t.Fatalf("GET /metrics returned %d, expected sample %s", response.Code, want)
+	}
 }

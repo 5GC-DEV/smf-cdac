@@ -127,6 +127,9 @@ func (smf *SMF) Initialize(c *cli.Command) error {
 		return err
 	}
 
+	// Metrics must start even when the optional logger configuration is absent.
+	go metrics.InitMetrics()
+
 	// Initiating a server for profiling
 	if factory.SmfConfig.Configuration.DebugProfilePort != 0 {
 		addr := fmt.Sprintf(":%d", factory.SmfConfig.Configuration.DebugProfilePort)
@@ -295,9 +298,6 @@ func (smf *SMF) setLogLevel() {
 			utilLogger.SetLogLevel(zap.InfoLevel)
 		}
 	}
-
-	// Initialise Statistics
-	go metrics.InitMetrics()
 }
 
 func (smf *SMF) FilterCli(c *cli.Command) (args []string) {
