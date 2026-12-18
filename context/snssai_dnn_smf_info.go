@@ -8,7 +8,7 @@ package context
 import (
 	"net"
 
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // SnssaiSmfInfo records the SMF S-NSSAI related information

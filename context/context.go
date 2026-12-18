@@ -15,13 +15,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/Nnrf_NFDiscovery"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nnrf_NFManagement"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nudm_SDM"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/nfConfigApi"
 	"github.com/5GC-DEV/util-cdac/drsm"
 	"github.com/google/uuid"
-	"github.com/omec-project/openapi/v2/Nnrf_NFDiscovery"
-	"github.com/omec-project/openapi/v2/Nnrf_NFManagement"
-	"github.com/omec-project/openapi/v2/Nudm_SDM"
-	"github.com/omec-project/openapi/v2/models"
-	"github.com/omec-project/openapi/v2/nfConfigApi"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 )

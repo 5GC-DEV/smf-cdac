@@ -6,8 +6,8 @@ package qos
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2"
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // The revert of a modification undoes each of the three things one can do: what it added is

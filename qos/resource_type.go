@@ -3,7 +3,7 @@
 
 package qos
 
-import "github.com/omec-project/openapi/v2/models"
+import "github.com/5GC-DEV/openapi-cdac/v2/models"
 
 // StandardizedResourceType returns the resource type TS 23.501 Table 5.7.4-1 assigns to a
 // standardized 5QI. The second result is false for a 5QI the table does not standardize, such as

@@ -3,7 +3,7 @@
 
 package qos
 
-import "github.com/omec-project/openapi/v2/models"
+import "github.com/5GC-DEV/openapi-cdac/v2/models"
 
 // A decision is a change to the policy in force, not all of it (TS 29.512 subclause 4.2.6.1): an
 // entry it carries replaces the committed one, an empty entry deletes it, and an entry it leaves out

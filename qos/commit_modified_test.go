@@ -6,8 +6,8 @@ package qos
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2"
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // A modification the UE accepted is what the session now runs, and the record has to say so. The

@@ -14,7 +14,7 @@ import (
 
 	"github.com/5GC-DEV/ngap-cdac/v2/aper"
 	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/omec-project/smf/logger"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/util"

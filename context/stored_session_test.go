@@ -19,11 +19,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/5GC-DEV/util-cdac/mongoapi"
 	gojson "github.com/goccy/go-json"
-	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/fsm"

@@ -9,9 +9,9 @@ import (
 	"os"
 	"testing"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/gin-gonic/gin"
-	"github.com/omec-project/openapi/v2/models"
 )
 
 func TestRenderSmContextResponseUsesMultipartForErrorWithBinaryParts(t *testing.T) {

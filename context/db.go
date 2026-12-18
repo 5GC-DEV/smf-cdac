@@ -19,11 +19,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/Namf_Communication"
+	"github.com/5GC-DEV/openapi-cdac/v2/Npcf_SMPolicyControl"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
 	"github.com/5GC-DEV/util-cdac/mongoapi"
 	gojson "github.com/goccy/go-json"
-	"github.com/omec-project/openapi/v2/Namf_Communication"
-	"github.com/omec-project/openapi/v2/Npcf_SMPolicyControl"
 	"github.com/omec-project/smf/factory"
 	"github.com/omec-project/smf/logger"
 	"go.mongodb.org/mongo-driver/v2/bson"

@@ -21,8 +21,8 @@ import (
 	"time"
 
 	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	mi "github.com/5GC-DEV/util-cdac/metricinfo"
-	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/consumer"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"

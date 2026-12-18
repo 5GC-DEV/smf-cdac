@@ -13,10 +13,10 @@ import (
 	"time"
 
 	"github.com/5GC-DEV/nas-cdac/v2/nasType"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	nrfCache "github.com/5GC-DEV/openapi-cdac/v2/nrfcache"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	"github.com/omec-project/openapi/v2/models"
-	nrfCache "github.com/omec-project/openapi/v2/nrfcache"
-	"github.com/omec-project/openapi/v2/utils"
 	"github.com/omec-project/smf/consumer"
 	smfContext "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/factory"

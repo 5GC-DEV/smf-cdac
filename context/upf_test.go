@@ -6,7 +6,7 @@ package context
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 func TestGetInterfaceReturnsActualSliceElement(t *testing.T) {

@@ -21,8 +21,8 @@ package oam
 import (
 	"net/http"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/gin-gonic/gin"
-	"github.com/omec-project/openapi/v2/utils"
 )
 
 // Route is the information for every URI.

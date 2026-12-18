@@ -8,8 +8,8 @@ import (
 	"net"
 	"testing"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
-	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/util"
 	"go.uber.org/zap"

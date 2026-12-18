@@ -6,7 +6,7 @@ package qos
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // The two ends have to be told the same thing. The user plane refuses a PCC rule that names no

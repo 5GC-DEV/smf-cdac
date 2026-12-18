@@ -9,8 +9,8 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	"github.com/omec-project/openapi/v2/models"
 	"github.com/omec-project/smf/context"
 )
 

@@ -6,7 +6,7 @@ package qos
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // A JSON null in a decision's rule maps decodes to a nil entry, and a nil entry is a deletion

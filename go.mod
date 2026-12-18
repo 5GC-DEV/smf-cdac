@@ -3,11 +3,12 @@ module github.com/omec-project/smf
 go 1.27.4
 
 require (
+	github.com/5GC-DEV/nas-cdac/v2 v2.0.0
+	github.com/5GC-DEV/ngap-cdac/v2 v2.0.0
 	github.com/5GC-DEV/util-cdac v0.5.6
 	github.com/gin-gonic/gin v1.12.0
 	github.com/goccy/go-json v0.12.0
 	github.com/google/uuid v1.6.0
-	github.com/omec-project/openapi/v2 v2.8.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
 	github.com/urfave/cli/v3 v3.14.0
@@ -17,8 +18,7 @@ require (
 )
 
 require (
-	github.com/5GC-DEV/nas-cdac/v2 v2.0.0 // indirect
-	github.com/5GC-DEV/ngap-cdac/v2 v2.0.0 // indirect
+	github.com/5GC-DEV/openapi-cdac/v2 v2.0.1 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bytedance/gopkg v0.1.4 // indirect
 	github.com/bytedance/sonic v1.15.5 // indirect

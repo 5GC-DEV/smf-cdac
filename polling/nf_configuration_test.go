@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/nfConfigApi"
+	"github.com/5GC-DEV/openapi-cdac/v2/nfconfigpoll"
 	gojson "github.com/goccy/go-json"
-	"github.com/omec-project/openapi/v2/nfConfigApi"
-	"github.com/omec-project/openapi/v2/nfconfigpoll"
 )
 
 // The polling logic is tested in openapi/nfconfigpoll. These tests check the SMF wiring: endpoint,

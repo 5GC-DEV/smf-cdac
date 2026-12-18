@@ -6,7 +6,7 @@ package qos
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // An entry the decision carries is the session's; an empty one deletes it; one the decision leaves

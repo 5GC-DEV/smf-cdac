@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
-	"github.com/omec-project/openapi/v2/utils"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 )
 
 func TestNewExtProblemDetails(t *testing.T) {

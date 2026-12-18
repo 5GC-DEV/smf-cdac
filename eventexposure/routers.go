@@ -23,10 +23,10 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	utilLogger "github.com/5GC-DEV/util-cdac/logger"
 	"github.com/5GC-DEV/util-cdac/middleware"
 	"github.com/gin-gonic/gin"
-	"github.com/omec-project/openapi/v2/utils"
 	"github.com/omec-project/smf/logger"
 )
 

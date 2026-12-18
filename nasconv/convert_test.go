@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/5GC-DEV/nas-cdac/v2/nasMessage"
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 func TestPDUSessionTypeConversions(t *testing.T) {

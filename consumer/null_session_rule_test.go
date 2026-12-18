@@ -6,7 +6,7 @@ package consumer
 import (
 	"testing"
 
-	"github.com/omec-project/openapi/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
 // A null session rule cannot create an association: there is nothing in it to validate or use.
