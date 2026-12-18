@@ -63,6 +63,7 @@ func Dispatch(msg *udp.Message) {
 		return
 	}
 
-	// stats
+	// Count inbound N4 messages across all PFCP message types.
 	metrics.IncrementN4MsgStats(context.SMF_Self().NfInstanceID, msg.PfcpMessage.MessageTypeName(), "In", "", "")
+	metrics.IncrementN4MsgStatsTotal()
 }

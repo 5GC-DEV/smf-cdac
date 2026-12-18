@@ -16,26 +16,9 @@ import (
 	"github.com/wmnsk/go-pfcp/message"
 )
 
-var heartbeatRequestReceived bool
-
 type Server struct {
 	addr *net.UDPAddr
 	Conn *net.UDPConn
-}
-
-func HandlePfcpHeartbeatRequestTest(msg *udp.Message) {
-	heartbeatRequestReceived = true
-}
-
-func Dispatch(msg *udp.Message) {
-	if msg.PfcpMessage == nil {
-		return
-	}
-	msgType := msg.PfcpMessage.MessageType()
-	switch msgType {
-	case message.MsgTypeHeartbeatRequest:
-		HandlePfcpHeartbeatRequestTest(msg)
-	}
 }
 
 func (s *Server) Start() error {
@@ -76,7 +59,13 @@ func TestRun(t *testing.T) {
 		IP:   net.ParseIP("127.0.0.1"),
 		Port: 1234,
 	}
-	go udp.Run(Dispatch)
+	// Wait for dispatch to finish before closing the test socket.
+	received := make(chan struct{}, 1)
+	udp.Run(func(msg *udp.Message) {
+		if msg.PfcpMessage != nil && msg.PfcpMessage.MessageType() == message.MsgTypeHeartbeatRequest {
+			received <- struct{}{}
+		}
+	})
 	err := udp.WaitForServer()
 	if err != nil {
 		t.Fatalf("failed to start PFCP server: %v", err)
@@ -109,14 +98,15 @@ func TestRun(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to start server: %v", err)
 	}
+	defer server.Conn.Close()
 	err = server.SendPFCPMessage(setupRequest, localAddr)
 	if err != nil {
 		t.Fatalf("failed to send PFCP message: %v", err)
 	}
 
-	time.Sleep(1 * time.Second)
-
-	if !heartbeatRequestReceived {
+	select {
+	case <-received:
+	case <-time.After(time.Second):
 		t.Error("expected Heartbeat Request to be received")
 	}
 }
@@ -150,7 +140,13 @@ func TestServerSendPfcp(t *testing.T) {
 
 	err = udp.SendPfcp(msg, remoteAddress, nil)
 	if err != nil {
-		t.Errorf("failed to send PFCP message: %v", err)
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.ReadFromUDP(make([]byte, udp.PFCP_MAX_UDP_LEN)); err != nil {
+		t.Errorf("failed to receive PFCP message: %v", err)
 	}
 }
 

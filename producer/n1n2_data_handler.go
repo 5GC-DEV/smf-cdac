@@ -143,6 +143,7 @@ func HandleUpdateN1Msg(txn *transaction.Transaction, response *models.UpdateSmCo
 			}*/
 			smContext.SubPduSessLog.Debugln("PDUSessionSMContextUpdate, sent SMContext Status Notification successfully")
 			metrics.IncrementSessReleaseStats(string(svcmsgtypes.NsmfPDUSessionRelease), "Out", "")
+			metrics.IncrementSessReleaseStatsTotal()
 		case nas.MsgTypePDUSessionEstablishmentRequest:
 			smContext.SubPduSessLog.Debugf("PDUSessionSMContextUpdate, N1 Msg PDU Session Establishment Request received")
 			if smContext.SMContextState != context.SmStateInActivePending {
@@ -270,7 +271,9 @@ func HandleUpCnxState(txn *transaction.Transaction, response *models.UpdateSmCon
 		n2Buf, err := context.BuildPDUSessionResourceSetupRequestTransfer(smContext)
 		if err != nil {
 			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSession Resource Setup Request Transfer Error(%s)", err.Error())
+			// Include local N2 encoding errors in the resource setup failure total.
 			metrics.IncrementResSetupFailureStats(smf_context.SMF_Self().NfInstanceID, smContext.Supi, string(smContext.PDUSessionID), smContext.Dnn)
+			metrics.IncrementResSetupFailureStatsTotal()
 		}
 		smContext.UpCnxState = models.UpCnxState_ACTIVATING
 		response.BinaryDataN2SmInformation = n2Buf
@@ -349,6 +352,7 @@ func HandleUpdateHoState(txn *transaction.Transaction, response *models.UpdateSm
 		if n2Buf, err := context.BuildPDUSessionResourceSetupRequestTransfer(smContext); err != nil {
 			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSession Resource Setup Request Transfer Error(%s)", err.Error())
 			metrics.IncrementResSetupFailureStats(smf_context.SMF_Self().NfInstanceID, smContext.Supi, string(smContext.PDUSessionID), smContext.Dnn)
+			metrics.IncrementResSetupFailureStatsTotal()
 		} else {
 			response.BinaryDataN2SmInformation = n2Buf
 		}

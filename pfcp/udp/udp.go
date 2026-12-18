@@ -6,6 +6,7 @@
 package udp
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -68,10 +69,15 @@ func Run(Dispatch func(*Message)) {
 	}
 	logger.PfcpLog.Infof("Listen on %s", addr.String())
 
-	go func() {
+	// Keep the reader bound to its original socket across server restarts.
+	go func(server *PfcpServer) {
 		for {
-			remoteAddr, pfcpMessage, eventData, err := readPfcpMessage()
+			remoteAddr, pfcpMessage, eventData, err := server.readPfcpMessage()
 			if err != nil {
+				// Retrying a closed socket would loop indefinitely during shutdown.
+				if errors.Is(err, net.ErrClosed) {
+					return
+				}
 				if err.Error() == "Receive resend PFCP request" {
 					logger.PfcpLog.Infoln(err)
 				} else {
@@ -82,7 +88,7 @@ func Run(Dispatch func(*Message)) {
 			msg := NewMessage(remoteAddr, pfcpMessage, eventData)
 			go Dispatch(&msg)
 		}
-	}()
+	}(Server)
 
 	ServerStartTime = time.Now()
 }
@@ -103,10 +109,11 @@ func WaitForServer() error {
 }
 
 func SendPfcp(msg message.Message, addr *net.UDPAddr, eventData interface{}) error {
-	if Server == nil {
+	server := Server
+	if server == nil {
 		return fmt.Errorf("PFCP server is not initialized")
 	}
-	if Server.Conn == nil {
+	if server.Conn == nil {
 		return fmt.Errorf("PFCP server is not listening")
 	}
 
@@ -116,28 +123,30 @@ func SendPfcp(msg message.Message, addr *net.UDPAddr, eventData interface{}) err
 		return err
 	}
 
-	tx := NewTransaction(msg, buf, Server.Conn, addr, eventData)
-	err = PutTransaction(tx)
+	tx := NewTransaction(msg, buf, server.Conn, addr, eventData)
+	err = server.putTransaction(tx)
 	if err != nil {
 		logger.PfcpLog.Errorf("Failed to send PFCP message: %v", err)
 		metrics.IncrementN4MsgStats(context.SMF_Self().NfInstanceID, msg.MessageTypeName(), "Out", "Failure", err.Error())
+		metrics.IncrementN4MsgStatsTotal()
 		return err
 	}
-	go startTxLifeCycle(tx)
+	go server.startTxLifeCycle(tx)
 	metrics.IncrementN4MsgStats(context.SMF_Self().NfInstanceID, msg.MessageTypeName(), "Out", "Success", "")
+	metrics.IncrementN4MsgStatsTotal()
 	return nil
 }
 
-func readPfcpMessage() (*net.UDPAddr, message.Message, interface{}, error) {
-	if Server == nil {
+func (server *PfcpServer) readPfcpMessage() (*net.UDPAddr, message.Message, interface{}, error) {
+	if server == nil {
 		return nil, nil, nil, fmt.Errorf("PFCP server is not initialized")
 	}
-	if Server.Conn == nil {
+	if server.Conn == nil {
 		return nil, nil, nil, fmt.Errorf("PFCP server is not listening")
 	}
 
 	buf := make([]byte, PFCP_MAX_UDP_LEN)
-	n, addr, err := Server.Conn.ReadFromUDP(buf)
+	n, addr, err := server.Conn.ReadFromUDP(buf)
 	if err != nil {
 		return addr, nil, nil, err
 	}
@@ -151,7 +160,7 @@ func readPfcpMessage() (*net.UDPAddr, message.Message, interface{}, error) {
 	var eventData interface{}
 	if IsRequest(msg) {
 		// Todo: Implement SendingResponse type of reliable delivery
-		tx, err := findTransaction(msg, addr)
+		tx, err := server.findTransaction(msg, addr)
 		if err != nil {
 			return addr, msg, nil, err
 		} else if tx != nil {
@@ -164,7 +173,7 @@ func readPfcpMessage() (*net.UDPAddr, message.Message, interface{}, error) {
 			return addr, msg, nil, nil
 		}
 	} else if IsResponse(msg) {
-		tx, err := findTransaction(msg, Server.Addr)
+		tx, err := server.findTransaction(msg, server.Addr)
 		if err != nil {
 			return addr, msg, nil, err
 		}
@@ -175,20 +184,20 @@ func readPfcpMessage() (*net.UDPAddr, message.Message, interface{}, error) {
 	return addr, msg, eventData, nil
 }
 
-func findTransaction(msg message.Message, addr *net.UDPAddr) (*Transaction, error) {
+func (server *PfcpServer) findTransaction(msg message.Message, addr *net.UDPAddr) (*Transaction, error) {
 	var tx *Transaction
 	consumerAddr := addr.String()
 
-	if Server == nil {
+	if server == nil {
 		return nil, fmt.Errorf("PFCP server is not initialized")
 	}
 
 	if IsResponse(msg) {
-		if _, exist := Server.ConsumerTable.Load(consumerAddr); !exist {
+		if _, exist := server.ConsumerTable.Load(consumerAddr); !exist {
 			return nil, fmt.Errorf("txTable not found")
 		}
 
-		txTable, _ := Server.ConsumerTable.Load(consumerAddr)
+		txTable, _ := server.ConsumerTable.Load(consumerAddr)
 		seqNum := msg.Sequence()
 
 		if _, exist := txTable.Load(seqNum); !exist {
@@ -197,10 +206,10 @@ func findTransaction(msg message.Message, addr *net.UDPAddr) (*Transaction, erro
 
 		tx, _ = txTable.Load(seqNum)
 	} else if IsRequest(msg) {
-		if _, exist := Server.ConsumerTable.Load(consumerAddr); !exist {
+		if _, exist := server.ConsumerTable.Load(consumerAddr); !exist {
 			return nil, nil
 		}
-		txTable, _ := Server.ConsumerTable.Load(consumerAddr)
+		txTable, _ := server.ConsumerTable.Load(consumerAddr)
 		seqNum := msg.Sequence()
 		if _, exist := txTable.Load(seqNum); !exist {
 			return nil, nil
@@ -210,12 +219,13 @@ func findTransaction(msg message.Message, addr *net.UDPAddr) (*Transaction, erro
 	return tx, nil
 }
 
-func PutTransaction(tx *Transaction) error {
+func PutTransaction(tx *Transaction) error { return Server.putTransaction(tx) }
+func (server *PfcpServer) putTransaction(tx *Transaction) error {
 	consumerAddr := tx.ConsumerAddr
-	if _, exist := Server.ConsumerTable.Load(consumerAddr); !exist {
-		Server.ConsumerTable.Store(consumerAddr, &TxTable{})
+	if _, exist := server.ConsumerTable.Load(consumerAddr); !exist {
+		server.ConsumerTable.Store(consumerAddr, &TxTable{})
 	}
-	txTable, _ := Server.ConsumerTable.Load(consumerAddr)
+	txTable, _ := server.ConsumerTable.Load(consumerAddr)
 	if _, exist := txTable.Load(tx.SequenceNumber); !exist {
 		txTable.Store(tx.SequenceNumber, tx)
 	} else {
@@ -224,10 +234,10 @@ func PutTransaction(tx *Transaction) error {
 	return nil
 }
 
-func startTxLifeCycle(tx *Transaction) {
+func (server *PfcpServer) startTxLifeCycle(tx *Transaction) {
 	sendErr := tx.Start()
 
-	err := removeTransaction(tx)
+	err := server.removeTransaction(tx)
 	if err != nil {
 		logger.PfcpLog.Warnln(err)
 	}
@@ -246,12 +256,12 @@ func startTxLifeCycle(tx *Transaction) {
 	}
 }
 
-func removeTransaction(tx *Transaction) error {
-	if Server == nil {
+func (server *PfcpServer) removeTransaction(tx *Transaction) error {
+	if server == nil {
 		return fmt.Errorf("PFCP server is not initialized")
 	}
 	consumerAddr := tx.ConsumerAddr
-	txTable, _ := Server.ConsumerTable.Load(consumerAddr)
+	txTable, _ := server.ConsumerTable.Load(consumerAddr)
 
 	if txTmp, exist := txTable.Load(tx.SequenceNumber); exist {
 		tx = txTmp
