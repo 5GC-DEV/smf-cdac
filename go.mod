@@ -8,7 +8,6 @@ require (
 	github.com/goccy/go-json v0.12.0
 	github.com/google/uuid v1.6.0
 	github.com/omec-project/nas/v2 v2.2.8
-	github.com/omec-project/ngap/v2 v2.1.11
 	github.com/omec-project/openapi/v2 v2.8.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/prometheus/client_model v0.6.3
@@ -19,6 +18,7 @@ require (
 )
 
 require (
+	github.com/5GC-DEV/ngap-cdac/v2 v2.0.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bytedance/gopkg v0.1.4 // indirect
 	github.com/bytedance/sonic v1.15.5 // indirect

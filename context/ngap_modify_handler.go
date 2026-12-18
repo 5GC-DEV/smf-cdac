@@ -4,8 +4,8 @@
 package context
 
 import (
-	"github.com/omec-project/ngap/v2/aper"
-	"github.com/omec-project/ngap/v2/ngapType"
+	"github.com/5GC-DEV/ngap-cdac/v2/aper"
+	"github.com/5GC-DEV/ngap-cdac/v2/ngapType"
 )
 
 // ModifyResponse is what the radio access network made of a modification: which QoS flows it
