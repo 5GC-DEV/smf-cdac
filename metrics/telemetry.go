@@ -97,7 +97,12 @@ func initSmfStats() *SmfStats {
 
 		sessions: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smf_pdu_sessions",
-			Help: "Number of SMF PDU sessions currently in the SMF",
+			Help: "Number of SMF PDU sessions grouped by SMF, slice, DNN and UPF",
+		}, []string{"smf_ip", "slice", "dnn", "upf"}),
+
+		sessionsTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "smf_pdu_sessions_total",
+			Help: "Total number of SM contexts currently in the SMF, by instance",
 		}, []string{"node_id"}),
 
 		// Keep grouped counts separate so summing the SMO gauge never counts sessions twice.
@@ -240,6 +245,18 @@ func (ps *SmfStats) register() error {
 	if err := prometheus.Register(ps.sessions); err != nil {
 		return err
 	}
+	if err := prometheus.Register(ps.sessionsTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.coreSubscriber); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.nfStatus); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.smfSvcStats); err != nil {
+		return err
+	}
 	if err := prometheus.Register(ps.sessProfile); err != nil {
 		return err
 	}
@@ -350,7 +367,77 @@ func IncrementSvcUdmMsgStats(smfID, msgType, direction, result, reason string) {
 
 // SetSessStats preserves the per-node gauge used by the SMO active sessions card.
 func SetSessStats(nodeId string, count uint64) {
-	smfStats.sessions.WithLabelValues(nodeId).Set(float64(count))
+	smfStats.sessionsTotal.WithLabelValues(nodeId).Set(float64(count))
+}
+
+// UpdateLiveSubscriber maintains the SMF-owned live subscriber series and the
+// grouped PDU-session count formerly maintained by metricfunc.
+func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf string, remove bool) {
+	if contextKey == "" {
+		contextKey = imsi
+	}
+	if contextKey == "" {
+		return
+	}
+
+	current := liveSubscriber{imsi: imsi, ip: ip, state: state, smfIP: smfIP, dnn: dnn, slice: slice, upf: upf}
+	currentGroup := sessionGroup{smfIP: smfIP, slice: slice, dnn: dnn, upf: upf}
+
+	liveSubscriberMu.Lock()
+	defer liveSubscriberMu.Unlock()
+
+	previous, exists := liveSubscribers[contextKey]
+	if exists {
+		smfStats.coreSubscriber.DeleteLabelValues(previous.imsi, previous.ip, previous.state, previous.smfIP, previous.dnn, previous.slice, previous.upf)
+	}
+
+	if remove {
+		if exists {
+			decrementSessionGroup(sessionGroup{smfIP: previous.smfIP, slice: previous.slice, dnn: previous.dnn, upf: previous.upf})
+			delete(liveSubscribers, contextKey)
+		}
+		return
+	}
+
+	if !exists {
+		liveSessionGroups[currentGroup]++
+	} else {
+		previousGroup := sessionGroup{smfIP: previous.smfIP, slice: previous.slice, dnn: previous.dnn, upf: previous.upf}
+		if previousGroup != currentGroup {
+			decrementSessionGroup(previousGroup)
+			liveSessionGroups[currentGroup]++
+		}
+	}
+	liveSubscribers[contextKey] = current
+	smfStats.coreSubscriber.WithLabelValues(imsi, ip, state, smfIP, dnn, slice, upf).Set(1)
+	smfStats.sessions.WithLabelValues(smfIP, slice, dnn, upf).Set(liveSessionGroups[currentGroup])
+}
+
+func decrementSessionGroup(group sessionGroup) {
+	count := liveSessionGroups[group] - 1
+	if count <= 0 {
+		delete(liveSessionGroups, group)
+		// Keep the label series at zero so the SMO can distinguish an empty
+		// group from a metric that has never been observed.
+		smfStats.sessions.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(0)
+		return
+	}
+	liveSessionGroups[group] = count
+	smfStats.sessions.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(count)
+}
+
+// SetNfStatus exposes UPF association state directly from the SMF metrics endpoint.
+func SetNfStatus(nfName, nfType string, connected bool) {
+	value := 0.0
+	if connected {
+		value = 1
+	}
+	smfStats.nfStatus.WithLabelValues(nfName, nfType).Set(value)
+}
+
+// IncrementSmfSvcStats exposes service-message counters directly from SMF.
+func IncrementSmfSvcStats(smfID, msgType string) {
+	smfStats.smfSvcStats.WithLabelValues(smfID, msgType).Inc()
 }
 
 // UpdateLiveSubscriber maintains the SMF-owned live subscriber series and the
