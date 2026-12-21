@@ -20,6 +20,7 @@ import (
 	"github.com/5GC-DEV/openapi-cdac"
 	"github.com/5GC-DEV/openapi-cdac/models"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
+	mi "github.com/5GC-DEV/util-cdac/metricinfo"
 	"github.com/gin-gonic/gin"
 	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/fsm"
@@ -39,6 +40,9 @@ func HTTPReleaseSmContext(c *gin.Context) {
 	var err error
 	logger.PduSessLog.Infoln("receive Release SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.ReleaseSmContext), "In", "", "")
+	stats.IncrementN11MsgStatsTotal()
+	// Count release requests before validation so rejected requests remain visible.
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_release_req.String())
 
 	var request models.ReleaseSmContextRequest
 	request.JsonData = new(models.SmContextReleaseData)
@@ -61,6 +65,7 @@ func HTTPReleaseSmContext(c *gin.Context) {
 		logger.PduSessLog.Errorln(problemDetail)
 		c.JSON(http.StatusBadRequest, rsp)
 		stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.ReleaseSmContext), "Out", http.StatusText(http.StatusBadRequest), "Malformed")
+		stats.IncrementN11MsgStatsTotal()
 		return
 	}
 
@@ -77,6 +82,7 @@ func HTTPReleaseSmContext(c *gin.Context) {
 	//	smContextRef, req.Body.(models.ReleaseSmContextRequest))
 
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.ReleaseSmContext), "Out", http.StatusText(http.StatusNoContent), "")
+	stats.IncrementN11MsgStatsTotal()
 	c.Status(http.StatusNoContent)
 }
 
@@ -90,6 +96,8 @@ func HTTPUpdateSmContext(c *gin.Context) {
 	var err error
 	logger.PduSessLog.Infoln("receive Update SM Context Request")
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.UpdateSmContext), "In", "", "")
+	stats.IncrementN11MsgStatsTotal()
+	stats.IncrementSmfSvcStats(smf_context.SMF_Self().NfInstanceID, mi.Smf_msg_type_pdu_sess_modify_req.String())
 
 	var request models.UpdateSmContextRequest
 	request.JsonData = new(models.SmContextUpdateData)
@@ -112,6 +120,7 @@ func HTTPUpdateSmContext(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, rsp)
 
 		stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.UpdateSmContext), "Out", http.StatusText(http.StatusBadRequest), "Malformed")
+		stats.IncrementN11MsgStatsTotal()
 		logger.PduSessLog.Errorln(err)
 		return
 	}
@@ -141,6 +150,7 @@ func HTTPUpdateSmContext(c *gin.Context) {
 			http.StatusText(http.StatusNotFound),
 			txn.Err.Error(),
 		)
+		stats.IncrementN11MsgStatsTotal()
 
 		c.JSON(http.StatusNotFound, problem)
 		return
@@ -168,6 +178,7 @@ func HTTPUpdateSmContext(c *gin.Context) {
 		return
 	}
 	stats.IncrementN11MsgStats(smf_context.SMF_Self().NfInstanceID, string(svcmsgtypes.UpdateSmContext), "Out", http.StatusText(HTTPResponse.Status), "")
+	stats.IncrementN11MsgStatsTotal()
 	if HTTPResponse.Status < 300 {
 		c.Render(HTTPResponse.Status, openapi.MultipartRelatedRender{Data: HTTPResponse.Body})
 	} else {

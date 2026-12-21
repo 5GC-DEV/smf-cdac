@@ -221,6 +221,7 @@ func NewSMContext(identifier string, pduSessID int32) (smContext *SMContext) {
 	smContextActive := incSMContextActive()
 	metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
 	metrics.IncrementNoOfSessions(string(svcmsgtypes.CreateSmContext), "success")
+	metrics.IncrementNoOfSessionsTotal()
 
 	// initialise log tags
 	smContext.initLogTags()
@@ -412,6 +413,7 @@ func RemoveSMContext(ref string) {
 	smContextActive := decSMContextActive()
 	metrics.SetSessStats(SMF_Self().NfInstanceID, smContextActive)
 	metrics.IncrementSessReleaseStats(string(svcmsgtypes.NsmfPDUSessionRelease), "Out", "")
+	metrics.IncrementSessReleaseStatsTotal()
 	if factory.SmfConfig.Configuration.EnableDbStore {
 		DeleteSmContextInDBByRef(smContext.Ref)
 	}
@@ -511,6 +513,7 @@ func (smContext *SMContext) PCFSelection() error {
 			SearchNFInstances(context.TODO(), models.NfType_PCF, models.NfType_SMF, &localVarOptionals)
 		if err != nil {
 			metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", "Failure", err.Error())
+			metrics.IncrementSvcNrfMsgStatsTotal()
 			return err
 		}
 		defer func() {
@@ -522,12 +525,14 @@ func (smContext *SMContext) PCFSelection() error {
 		if res != nil {
 			if status := res.StatusCode; status != http.StatusOK {
 				metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", "Failure", "")
+				metrics.IncrementSvcNrfMsgStatsTotal()
 				logger.CtxLog.Warnf("NFDiscovery PCF return status: %d", status)
 			}
 		}
 
 		// Select PCF from available PCF
 		metrics.IncrementSvcNrfMsgStats(SMF_Self().NfInstanceID, string(svcmsgtypes.NnrfNFDiscoveryPcf), "In", http.StatusText(res.StatusCode), "")
+		metrics.IncrementSvcNrfMsgStatsTotal()
 	}
 
 	smContext.SelectedPCFProfile = rep.NfInstances[0]
@@ -797,11 +802,12 @@ func (smContext *SMContext) CommitSmPolicyDecision(status bool) error {
 }
 
 func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
-	if smContext.SMContextState != SmStateActive || smContext.Tunnel == nil || len(smContext.Tunnel.DataPathPool) <= 1 {
+	if smContext.SMContextState != SmStateActive || smContext.Tunnel == nil {
 		return "", ""
 	}
+	// A single-path tunnel can already have the UPF at map key 1.
 	dataPath := smContext.Tunnel.DataPathPool[1]
-	if dataPath == nil || dataPath.FirstDPNode == nil || dataPath.FirstDPNode.UPF == nil {
+	if dataPath == nil {
 		return "", ""
 	}
 	dpNode := dataPath.FirstDPNode
@@ -821,8 +827,6 @@ func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
 }
 
 // PublishSmCtxtInfo updates SMF-owned live subscriber and session metrics.
-// These metrics are exposed directly on the SMF Prometheus endpoint; no Kafka
-// event is required for metricfunc aggregation.
 func (smContext *SMContext) PublishSmCtxtInfo() {
 	var op mi.SubscriberOp
 	var subscriber mi.CoreSubscriber
@@ -836,12 +840,12 @@ func (smContext *SMContext) PublishSmCtxtInfo() {
 		subscriber.Slice = "sd:" + smContext.Snssai.Sd + " sst:" + strconv.Itoa(int(smContext.Snssai.Sst))
 	}
 	subscriber.Dnn = smContext.Dnn
-	subscriber.UpfName, _ = smContext.getSmCtxtUpf()
+	subscriber.UpfName, subscriber.UpfAddr = smContext.getSmCtxtUpf()
 	subscriber.SmfIp = SMF_Self().PodIp
 
 	metrics.UpdateLiveSubscriber(
 		smContext.Ref, subscriber.Imsi, subscriber.IPAddress, subscriber.SmfSubState,
-		subscriber.SmfIp, subscriber.Dnn, subscriber.Slice, subscriber.UpfName,
+		subscriber.SmfIp, subscriber.Dnn, subscriber.Slice, subscriber.UpfName, subscriber.UpfAddr,
 		op == mi.SubsOpDel,
 	)
 }
@@ -849,7 +853,8 @@ func (smContext *SMContext) PublishSmCtxtInfo() {
 func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.SubscriberOp) {
 	switch state {
 	case SmStateInit:
-		return IDLE, mi.SubsOpAdd
+		// The FSM returns to Init after release. Do not recreate the session.
+		return IDLE, mi.SubsOpDel
 	case SmStateActivePending:
 		return IDLE, mi.SubsOpMod
 	case SmStateActive:

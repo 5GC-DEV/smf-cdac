@@ -499,8 +499,10 @@ func SendHeartbeatResponse(addr *net.UDPAddr, sequenceNumber uint32) error {
 func HandlePfcpSendError(msg message.Message, pfcpErr error) {
 	logger.PfcpLog.Errorf("send of PFCP msg [%v] failed, %v",
 		msg.MessageTypeName(), pfcpErr.Error())
+	// Include asynchronous send failures in the SMO N4 total.
 	metrics.IncrementN4MsgStats(smf_context.SMF_Self().NfInstanceID,
 		msg.MessageTypeName(), "Out", "Failure", pfcpErr.Error())
+	metrics.IncrementN4MsgStatsTotal()
 
 	// Refresh SMF DNS Cache incase of any send failure(includes timeout)
 	smf_context.RefreshDnsHostIpCache()

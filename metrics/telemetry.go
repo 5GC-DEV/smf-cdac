@@ -10,6 +10,7 @@
 package metrics
 
 import (
+	"net"
 	"net/http"
 	"sync"
 
@@ -20,31 +21,40 @@ import (
 
 // SmfStats captures SMF level stats
 type SmfStats struct {
-	n11Msg             *prometheus.CounterVec
-	n4Msg              *prometheus.CounterVec
-	svcNrfMsg          *prometheus.CounterVec
-	svcPcfMsg          *prometheus.CounterVec
-	svcUdmMsg          *prometheus.CounterVec
-	sessions           *prometheus.GaugeVec
-	sessProfile        *prometheus.GaugeVec
-	sessStats          *prometheus.CounterVec
-	sessRequest        *prometheus.CounterVec
-	sessRelease        *prometheus.CounterVec
-	sessFailure        *prometheus.CounterVec
-	resSetupFailure    *prometheus.CounterVec
-	ue_session_ip_info *prometheus.GaugeVec
-	coreSubscriber     *prometheus.GaugeVec
-	nfStatus           *prometheus.GaugeVec
-	smfSvcStats        *prometheus.CounterVec
-	sessionsTotal      *prometheus.GaugeVec
+	sessionGroups        *prometheus.GaugeVec
+	coreSubscriber       *prometheus.GaugeVec
+	nfStatus             *prometheus.GaugeVec
+	smfSvcStats          *prometheus.CounterVec
+	n11Msg               *prometheus.CounterVec
+	n11MsgTotal          prometheus.Counter
+	n4Msg                *prometheus.CounterVec
+	n4MsgTotal           prometheus.Counter
+	svcNrfMsg            *prometheus.CounterVec
+	svcNrfMsgTotal       prometheus.Counter
+	svcPcfMsg            *prometheus.CounterVec
+	svcPcfMsgTotal       prometheus.Counter
+	svcUdmMsg            *prometheus.CounterVec
+	svcUdmMsgTotal       prometheus.Counter
+	sessions             *prometheus.GaugeVec
+	sessProfile          *prometheus.GaugeVec
+	sessStats            *prometheus.CounterVec
+	sessStatsTotal       prometheus.Counter
+	sessRequest          *prometheus.CounterVec
+	sessRequestTotal     prometheus.Counter
+	sessRelease          *prometheus.CounterVec
+	sessReleaseTotal     prometheus.Counter
+	sessFailure          *prometheus.CounterVec
+	sessFailureTotal     prometheus.Counter
+	resSetupFailure      *prometheus.CounterVec
+	resSetupFailureTotal prometheus.Counter
+	ue_session_ip_info   *prometheus.GaugeVec
 }
 
 var smfStats *SmfStats
 
-// liveSubscriber stores the current labels for one SM context. Using the SM
-// context reference as the key keeps multiple PDU sessions for one SUPI distinct.
+// liveSubscriber tracks each PDU session separately, even when several share a SUPI.
 type liveSubscriber struct {
-	imsi, ip, state, smfIP, dnn, slice, upf string
+	imsi, ip, state, smfIP, dnn, slice, upf, upfAddr string
 }
 
 type sessionGroup struct {
@@ -59,45 +69,47 @@ var (
 
 func initSmfStats() *SmfStats {
 	return &SmfStats{
+		// SMO uses the detailed series for breakdowns and smf_*_total for dashboard totals.
 		n11Msg: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "n11_messages_total",
+			Name: "n11_messages",
 			Help: "N11 interface counters",
 		}, []string{"smf_id", "msg_type", "direction", "result", "reason"}),
 
 		n4Msg: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "n4_messages_total",
+			Name: "n4_messages",
 			Help: "N4 interface counters",
 		}, []string{"smf_id", "msg_type", "direction", "result", "reason"}),
 
 		svcNrfMsg: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "nrf_messages_total",
+			Name: "nrf_messages",
 			Help: "NRF service counters",
 		}, []string{"smf_id", "msg_type", "direction", "result", "reason"}),
 
 		svcPcfMsg: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "pcf_messages_total",
+			Name: "pcf_messages",
 			Help: "PCF service counters",
 		}, []string{"smf_id", "msg_type", "direction", "result", "reason"}),
 
 		svcUdmMsg: prometheus.NewCounterVec(prometheus.CounterOpts{
-			Name: "udm_messages_total",
+			Name: "udm_messages",
 			Help: "UDM service counters",
 		}, []string{"smf_id", "msg_type", "direction", "result", "reason"}),
 
 		sessions: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smf_pdu_sessions",
+			Help: "Number of SMF PDU sessions currently in the SMF",
+		}, []string{"node_id"}),
+
+		// Keep grouped counts separate so summing the SMO gauge never counts sessions twice.
+		sessionGroups: prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Name: "smf_pdu_sessions_by_group",
 			Help: "Number of SMF PDU sessions grouped by SMF, slice, DNN and UPF",
 		}, []string{"smf_ip", "slice", "dnn", "upf"}),
-
-		sessionsTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "smf_pdu_sessions_total",
-			Help: "Total number of SM contexts currently in the SMF, by instance",
-		}, []string{"node_id"}),
 
 		coreSubscriber: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "core_subscriber",
 			Help: "Current SMF subscriber and PDU-session details",
-		}, []string{"imsi", "ip_addr", "state", "smf_ip", "dnn", "slice", "upf"}),
+		}, []string{"imsi", "ip_addr", "state", "smf_ip", "dnn", "slice", "upf", "upf_addr", "sm_context_ref"}),
 
 		nfStatus: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "nf_status",
@@ -116,7 +128,7 @@ func initSmfStats() *SmfStats {
 
 		sessStats: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smf_pdu_session_stats",
-			Help: "Counter of total session status",
+			Help: "Counter of total session creations",
 		}, []string{"msg_type", "result"}),
 
 		sessRequest: prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -143,10 +155,73 @@ func initSmfStats() *SmfStats {
 			Name: "ue_supi_ip_info",
 			Help: "Mapping of UE SUPI (IMSI) to allocated IP address",
 		}, []string{"ueid", "ueip"}),
+
+		sessRequestTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_pdu_session_requested_total",
+			Help: "Total count of session requests",
+		}),
+
+		sessStatsTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_pdu_session_created_total",
+			Help: "Total count of session creations",
+		}),
+
+		sessFailureTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_pdu_session_failed_total",
+			Help: "Total count of session failures",
+		}),
+
+		sessReleaseTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_pdu_session_released_total",
+			Help: "Total count of session releases",
+		}),
+
+		resSetupFailureTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_resource_setup_failed_total",
+			Help: "Total count of SMF PDU session resource setup failures",
+		}),
+
+		n11MsgTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_n11_messages_total",
+			Help: "Total N11 interface counters",
+		}),
+
+		svcNrfMsgTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_nrf_messages_total",
+			Help: "Total NRF service counters",
+		}),
+
+		svcPcfMsgTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_pcf_messages_total",
+			Help: "Total PCF service counters",
+		}),
+
+		svcUdmMsgTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_udm_messages_total",
+			Help: "Total UDM service counters",
+		}),
+
+		n4MsgTotal: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "smf_n4_messages_total",
+			Help: "Total N4 interface counters",
+		}),
 	}
 }
 
 func (ps *SmfStats) register() error {
+	if err := prometheus.Register(ps.sessionGroups); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.coreSubscriber); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.nfStatus); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.smfSvcStats); err != nil {
+		return err
+	}
+
 	if err := prometheus.Register(ps.n11Msg); err != nil {
 		return err
 	}
@@ -163,18 +238,6 @@ func (ps *SmfStats) register() error {
 		return err
 	}
 	if err := prometheus.Register(ps.sessions); err != nil {
-		return err
-	}
-	if err := prometheus.Register(ps.sessionsTotal); err != nil {
-		return err
-	}
-	if err := prometheus.Register(ps.coreSubscriber); err != nil {
-		return err
-	}
-	if err := prometheus.Register(ps.nfStatus); err != nil {
-		return err
-	}
-	if err := prometheus.Register(ps.smfSvcStats); err != nil {
 		return err
 	}
 	if err := prometheus.Register(ps.sessProfile); err != nil {
@@ -198,6 +261,36 @@ func (ps *SmfStats) register() error {
 	if err := prometheus.Register(ps.ue_session_ip_info); err != nil {
 		return err
 	}
+	if err := prometheus.Register(ps.sessRequestTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.sessStatsTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.sessFailureTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.sessReleaseTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.resSetupFailureTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.n11MsgTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.svcNrfMsgTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.svcPcfMsgTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.svcUdmMsgTotal); err != nil {
+		return err
+	}
+	if err := prometheus.Register(ps.n4MsgTotal); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -209,10 +302,22 @@ func init() {
 	}
 }
 
+// Keep the metrics endpoint independent of the profiling server.
+func metricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/metrics", promhttp.Handler())
+	return mux
+}
+
 // InitMetrics initialises SMF stats
 func InitMetrics() {
-	http.Handle("/metrics", promhttp.Handler())
-	err := http.ListenAndServe(":9089", nil)
+	listener, err := net.Listen("tcp", ":9089")
+	if err != nil {
+		logger.InitLog.Fatalf("failed to bind SMF metrics port 9089: %v", err)
+		return
+	}
+	logger.InitLog.Infof("SMF Prometheus metrics listening on %s/metrics", listener.Addr())
+	err = http.Serve(listener, metricsHandler())
 	if err != nil {
 		logger.InitLog.Fatalf("failed to start metrics server: %v", err)
 	}
@@ -243,14 +348,14 @@ func IncrementSvcUdmMsgStats(smfID, msgType, direction, result, reason string) {
 	smfStats.svcUdmMsg.WithLabelValues(smfID, msgType, direction, result, reason).Inc()
 }
 
-// SetSessStats maintains Session level stats
+// SetSessStats preserves the per-node gauge used by the SMO active sessions card.
 func SetSessStats(nodeId string, count uint64) {
-	smfStats.sessionsTotal.WithLabelValues(nodeId).Set(float64(count))
+	smfStats.sessions.WithLabelValues(nodeId).Set(float64(count))
 }
 
 // UpdateLiveSubscriber maintains the SMF-owned live subscriber series and the
 // grouped PDU-session count formerly maintained by metricfunc.
-func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf string, remove bool) {
+func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf, upfAddr string, remove bool) {
 	if contextKey == "" {
 		contextKey = imsi
 	}
@@ -258,7 +363,7 @@ func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf st
 		return
 	}
 
-	current := liveSubscriber{imsi: imsi, ip: ip, state: state, smfIP: smfIP, dnn: dnn, slice: slice, upf: upf}
+	current := liveSubscriber{imsi: imsi, ip: ip, state: state, smfIP: smfIP, dnn: dnn, slice: slice, upf: upf, upfAddr: upfAddr}
 	currentGroup := sessionGroup{smfIP: smfIP, slice: slice, dnn: dnn, upf: upf}
 
 	liveSubscriberMu.Lock()
@@ -266,7 +371,7 @@ func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf st
 
 	previous, exists := liveSubscribers[contextKey]
 	if exists {
-		smfStats.coreSubscriber.DeleteLabelValues(previous.imsi, previous.ip, previous.state, previous.smfIP, previous.dnn, previous.slice, previous.upf)
+		smfStats.coreSubscriber.DeleteLabelValues(previous.imsi, previous.ip, previous.state, previous.smfIP, previous.dnn, previous.slice, previous.upf, previous.upfAddr, contextKey)
 	}
 
 	if remove {
@@ -287,8 +392,8 @@ func UpdateLiveSubscriber(contextKey, imsi, ip, state, smfIP, dnn, slice, upf st
 		}
 	}
 	liveSubscribers[contextKey] = current
-	smfStats.coreSubscriber.WithLabelValues(imsi, ip, state, smfIP, dnn, slice, upf).Set(1)
-	smfStats.sessions.WithLabelValues(smfIP, slice, dnn, upf).Set(liveSessionGroups[currentGroup])
+	smfStats.coreSubscriber.WithLabelValues(imsi, ip, state, smfIP, dnn, slice, upf, upfAddr, contextKey).Set(1)
+	smfStats.sessionGroups.WithLabelValues(smfIP, slice, dnn, upf).Set(liveSessionGroups[currentGroup])
 }
 
 func decrementSessionGroup(group sessionGroup) {
@@ -297,11 +402,11 @@ func decrementSessionGroup(group sessionGroup) {
 		delete(liveSessionGroups, group)
 		// Keep the label series at zero so the SMO can distinguish an empty
 		// group from a metric that has never been observed.
-		smfStats.sessions.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(0)
+		smfStats.sessionGroups.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(0)
 		return
 	}
 	liveSessionGroups[group] = count
-	smfStats.sessions.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(count)
+	smfStats.sessionGroups.WithLabelValues(group.smfIP, group.slice, group.dnn, group.upf).Set(count)
 }
 
 // SetNfStatus exposes UPF association state directly from the SMF metrics endpoint.
@@ -313,7 +418,7 @@ func SetNfStatus(nfName, nfType string, connected bool) {
 	smfStats.nfStatus.WithLabelValues(nfName, nfType).Set(value)
 }
 
-// IncrementSmfSvcStats exposes service-message counters directly from SMF.
+// IncrementSmfSvcStats counts PDU messages directly in SMF, replacing metricfunc aggregation.
 func IncrementSmfSvcStats(smfID, msgType string) {
 	smfStats.smfSvcStats.WithLabelValues(smfID, msgType).Inc()
 }
@@ -354,4 +459,80 @@ func SetUESessionIP(ueid, ueip string) {
 
 func DeleteUESessionIP(ueid, ueip string) {
 	smfStats.ue_session_ip_info.DeleteLabelValues(ueid, ueip)
+}
+
+// Update SMO totals alongside the corresponding detailed counters at each call site.
+
+// IncrementNoOfSessReqTotal counts PDU session requests.
+func IncrementNoOfSessReqTotal() {
+	smfStats.sessRequestTotal.Inc()
+}
+
+// IncrementNoOfSessionsTotal counts SM context creations.
+func IncrementNoOfSessionsTotal() {
+	smfStats.sessStatsTotal.Inc()
+}
+
+// IncrementSessFailureStatsTotal counts session failures.
+func IncrementSessFailureStatsTotal() {
+	smfStats.sessFailureTotal.Inc()
+}
+
+// IncrementSessReleaseStatsTotal counts session releases.
+func IncrementSessReleaseStatsTotal() {
+	smfStats.sessReleaseTotal.Inc()
+}
+
+// IncrementResSetupFailureStatsTotal counts resource setup failures.
+func IncrementResSetupFailureStatsTotal() {
+	smfStats.resSetupFailureTotal.Inc()
+}
+
+// IncrementN11MsgStatsTotal counts N11 messages.
+func IncrementN11MsgStatsTotal() {
+	smfStats.n11MsgTotal.Inc()
+}
+
+// IncrementSvcNrfMsgStatsTotal counts NRF messages.
+func IncrementSvcNrfMsgStatsTotal() {
+	smfStats.svcNrfMsgTotal.Inc()
+}
+
+// IncrementSvcPcfMsgStatsTotal counts PCF messages.
+func IncrementSvcPcfMsgStatsTotal() {
+	smfStats.svcPcfMsgTotal.Inc()
+}
+
+// IncrementSvcUdmMsgStatsTotal counts UDM messages.
+func IncrementSvcUdmMsgStatsTotal() {
+	smfStats.svcUdmMsgTotal.Inc()
+}
+
+// IncrementN4MsgStatsTotal counts N4 messages.
+func IncrementN4MsgStatsTotal() {
+	smfStats.n4MsgTotal.Inc()
+}
+
+// InitStats lets SMO display zero before the first event arrives.
+func InitStats(smfID string) {
+	smfStats.n11Msg.WithLabelValues(smfID, "", "In", "", "").Add(0)
+	smfStats.n4Msg.WithLabelValues(smfID, "", "In", "", "").Add(0)
+	smfStats.svcNrfMsg.WithLabelValues(smfID, "", "In", "", "").Add(0)
+	smfStats.svcPcfMsg.WithLabelValues(smfID, "", "In", "", "").Add(0)
+	smfStats.svcUdmMsg.WithLabelValues(smfID, "", "In", "", "").Add(0)
+	smfStats.sessStats.WithLabelValues("", "").Add(0)
+	smfStats.sessRequest.WithLabelValues(smfID, "", "").Add(0)
+	smfStats.sessRelease.WithLabelValues("", "Out", "").Add(0)
+	smfStats.sessFailure.WithLabelValues(smfID, "", "Out", "").Add(0)
+	smfStats.resSetupFailure.WithLabelValues(smfID, "", "", "").Add(0)
+	smfStats.sessRequestTotal.Add(0)
+	smfStats.sessStatsTotal.Add(0)
+	smfStats.sessFailureTotal.Add(0)
+	smfStats.sessReleaseTotal.Add(0)
+	smfStats.resSetupFailureTotal.Add(0)
+	smfStats.n11MsgTotal.Add(0)
+	smfStats.svcNrfMsgTotal.Add(0)
+	smfStats.svcPcfMsgTotal.Add(0)
+	smfStats.svcUdmMsgTotal.Add(0)
+	smfStats.n4MsgTotal.Add(0)
 }
