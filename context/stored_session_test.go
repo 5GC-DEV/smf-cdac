@@ -1107,9 +1107,10 @@ func TestReleasingAStoredSessionLeavesTheSessionGaugeAlone(t *testing.T) {
 }
 
 // sessionGauge reads the session gauge this SMF publishes.
+// sessionGauge reads the session gauge this SMF publishes.
 func sessionGauge(t *testing.T) float64 {
 	t.Helper()
-	value, ok := metricValue(t, "smf_pdu_sessions", map[string]string{"node_id": context.SMF_Self().NfInstanceID})
+	value, ok := metricValue(t, "smf_pdu_sessions_total", map[string]string{"node_id": context.SMF_Self().NfInstanceID})
 	if !ok {
 		t.Fatalf("the session gauge is not published")
 	}

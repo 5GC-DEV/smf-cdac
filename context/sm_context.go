@@ -1586,6 +1586,16 @@ func (smContext *SMContext) getSmCtxtUpf() (name, ip string) {
 	return upfName, upfIP
 }
 
+// publishPduSessEvent is a seam so tests can capture subscriber events.
+var publishPduSessEvent = func(s mi.CoreSubscriber, op mi.SubscriberOp) error {
+	metrics.UpdateLiveSubscriber(
+		s.SmfId, s.Imsi, s.IPAddress, s.SmfSubState,
+		s.SmfIp, s.Dnn, s.Slice, s.UpfName,
+		op == mi.SubsOpDel,
+	)
+	return nil
+}
+
 // PublishSmCtxtInfo updates SMF-owned live subscriber and session metrics.
 // These metrics are exposed directly on the SMF Prometheus endpoint; no Kafka
 // event is required for metricfunc aggregation.
@@ -1604,11 +1614,17 @@ func (smContext *SMContext) PublishSmCtxtInfo() {
 	subscriber.Dnn = smContext.Dnn
 	subscriber.UpfName, _ = smContext.getSmCtxtUpf()
 	subscriber.SmfIp = SMF_Self().PodIp
-	metrics.UpdateLiveSubscriber(
-		smContext.Ref, subscriber.Imsi, subscriber.IPAddress, subscriber.SmfSubState,
-		subscriber.SmfIp, subscriber.Dnn, subscriber.Slice, subscriber.UpfName,
-		op == mi.SubsOpDel,
-	)
+	subscriber.SmfId = smContext.Ref
+	subscriber.SmfId = smContext.Ref
+	if op == mi.SubsOpDel && smContext.SupersededByAnother() {
+		// A newer session replaced this one, so don't report the subscriber's session as ended.
+		// Still drop this old entry so it isn't counted as a live session.
+		metrics.UpdateLiveSubscriber(smContext.Ref, subscriber.Imsi, "", "", "", "", "", "", true)
+		return
+	}
+	if err := publishPduSessEvent(subscriber, op); err != nil {
+		smContext.SubCtxLog.Errorf("failed to publish sm ctxt info: %v", err)
+	}
 }
 
 func mapPduSessStateToMetricStateAndOp(state SMContextState) (string, mi.SubscriberOp) {

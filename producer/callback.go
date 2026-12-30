@@ -59,8 +59,8 @@ func HandleSMPolicyUpdateNotify(eventData any) error {
 	request := txn.Req.(models.SmPolicyNotification)
 	smContext := txn.Ctxt.(*smfContext.SMContext)
 
-	smContext.SMLock.Lock()
-	defer smContext.SMLock.Unlock()
+	//smContext.SMLock.Lock()
+	// defer smContext.SMLock.Unlock()
 
 	logger.PduSessLog.Infoln("In HandleSMPolicyUpdateNotify")
 

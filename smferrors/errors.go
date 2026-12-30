@@ -50,6 +50,8 @@ var (
 	SMContextNotFound          = NewExtProblemDetailsNotFound("Resource Not Found", "SMContext Ref is not found")
 	PduSessionTypeNotSupported = NewExtProblemDetailsWithCause("PduSession Type Not Supported", http.StatusForbidden,
 		"Unstructured PDU Type is not Supported.", utils.CauseRequestRejected)
+	PduSessionDoesNotExist = NewExtProblemDetailsWithCause("PDU Session Does Not Exist", http.StatusNotFound,
+		"The requested PDU session does not exist in the SMF.", utils.CauseContextNotFound)
 )
 
 var ErrorType = map[string]models.ExtProblemDetails{
@@ -66,6 +68,7 @@ var ErrorType = map[string]models.ExtProblemDetails{
 	"ApplySMPolicyFailure":          ApplySMPolicyFailure,
 	"AMFDiscoveryFailure":           AMFDiscoveryFailure,
 	"PDUSessionTypeIPv4OnlyAllowed": PduSessionTypeNotSupported,
+	"PDUSessionDoesNotExist":        PduSessionDoesNotExist,
 }
 
 // NewExtProblemDetails creates an ExtProblemDetails with basic fields
