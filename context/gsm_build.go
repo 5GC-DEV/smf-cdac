@@ -241,7 +241,10 @@ func BuildGSMPDUSessionReleaseCommand(smContext *SMContext) ([]byte, error) {
 	pDUSessionReleaseCommand.SetCauseValue(nasMessage.Cause5GSMRegularDeactivation) // #36 (0x24)
 	// End of Modification
 
-	return m.PlainNasEncode()
+	//return m.PlainNasEncode()
+	buf, err := m.PlainNasEncode()
+	smContext.SubGsmLog.Infof("PDU Session Release Command NAS: %x", buf)
+	return buf, err
 }
 
 // 3GPP Reference: TS 24.501, Section 8.3.4 – "PDU Session Modification Command"
