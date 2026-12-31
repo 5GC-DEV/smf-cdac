@@ -243,7 +243,9 @@ func BuildGSMPDUSessionReleaseCommand(smContext *SMContext) ([]byte, error) {
 
 	//return m.PlainNasEncode()
 	buf, err := m.PlainNasEncode()
-	smContext.SubGsmLog.Infof("PDU Session Release Command NAS: %x", buf)
+	if smContext.SubGsmLog != nil {
+		smContext.SubGsmLog.Infof("PDU Session Release Command NAS: %x", buf)
+	}
 	return buf, err
 }
 
