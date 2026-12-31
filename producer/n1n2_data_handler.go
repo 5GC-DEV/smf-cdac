@@ -18,7 +18,6 @@ import (
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/smf/consumer"
 	"github.com/omec-project/smf/context"
-	smf_context "github.com/omec-project/smf/context"
 	"github.com/omec-project/smf/metrics"
 	"github.com/omec-project/smf/qos"
 	"github.com/omec-project/smf/smferrors"
@@ -657,7 +656,7 @@ func HandleUpdateHoState(txn *transaction.Transaction, response *models.UpdateSm
 
 		if n2Buf, err := context.BuildPDUSessionResourceSetupRequestTransfer(smContext); err != nil {
 			smContext.SubPduSessLog.Errorf("PDUSessionSMContextUpdate, build PDUSession Resource Setup Request Transfer Error(%s)", err.Error())
-			metrics.IncrementResSetupFailureStats(smf_context.SMF_Self().NfInstanceID, smContext.Supi, string(smContext.PDUSessionID), smContext.Dnn)
+			metrics.IncrementResSetupFailureStats(context.SMF_Self().NfInstanceID, smContext.Supi, string(smContext.PDUSessionID), smContext.Dnn)
 		} else {
 			tmpFile, err := util.CreatePayloadTempFile(n2Buf)
 			if err != nil {

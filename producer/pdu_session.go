@@ -498,23 +498,6 @@ func HandlePDUSessionSMContextCreate(eventData any) error {
 	// TODO: UECM registration
 }
 
-func pduSessionTypeToString(pduType uint8) string {
-	switch pduType {
-	case nasMessage.PDUSessionTypeIPv4:
-		return "IPv4"
-	case nasMessage.PDUSessionTypeIPv6:
-		return "IPv6"
-	case nasMessage.PDUSessionTypeIPv4IPv6:
-		return "IPv4IPv6"
-	case nasMessage.PDUSessionTypeEthernet:
-		return "Ethernet"
-	case nasMessage.PDUSessionTypeUnstructured:
-		return "Unstructured"
-	default:
-		return "IPv4"
-	}
-}
-
 func HandlePDUSessionSMContextUpdate(eventData any) error {
 	txn := eventData.(*transaction.Transaction)
 	smContext := txn.Ctxt.(*smf_context.SMContext)

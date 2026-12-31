@@ -238,7 +238,7 @@ func BuildGSMPDUSessionReleaseCommand(smContext *SMContext) ([]byte, error) {
 	pDUSessionReleaseCommand.SetPDUSessionID(uint8(smContext.PDUSessionID))
 	pDUSessionReleaseCommand.SetPTI(smContext.Pti)
 	// Modification According to the 3GPP TS 24.501, Section 6.3.3 Network-requested PDU session release procedure
-	pDUSessionReleaseCommand.SetCauseValue(0x24)
+	pDUSessionReleaseCommand.SetCauseValue(nasMessage.Cause5GSMRegularDeactivation) // #36 (0x24)
 	// End of Modification
 
 	return m.PlainNasEncode()

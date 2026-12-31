@@ -19,6 +19,11 @@ import (
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
+const (
+	labelDirection = "direction"
+	labelDnn       = "dnn"
+)
+
 // SmfStats captures SMF level stats
 type SmfStats struct {
 	n11Msg             *prometheus.CounterVec
@@ -76,7 +81,7 @@ var (
 )
 
 // msgCounterLabels is the shared label set for the per-interface message counters below.
-var msgCounterLabels = []string{"smf_id", "msg_type", "direction", "result", "reason"}
+var msgCounterLabels = []string{"smf_id", "msg_type", labelDirection, "result", "reason"}
 
 // labelUpf is the user-plane label shared by the counters below.
 const labelUpf = "upf"
@@ -111,7 +116,7 @@ func initSmfStats() *SmfStats {
 		sessions: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smf_pdu_sessions",
 			Help: "Number of SMF PDU sessions grouped by SMF, slice, DNN and UPF",
-		}, []string{"smf_ip", "slice", "dnn", "upf"}),
+		}, []string{"smf_ip", "slice", labelDnn, "upf"}),
 
 		sessionsTotal: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "smf_pdu_sessions_total",
@@ -121,7 +126,7 @@ func initSmfStats() *SmfStats {
 		coreSubscriber: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "core_subscriber",
 			Help: "Current SMF subscriber and PDU-session details",
-		}, []string{"imsi", "ip_addr", "state", "smf_ip", "dnn", "slice", "upf"}),
+		}, []string{"imsi", "ip_addr", "state", "smf_ip", labelDnn, "slice", "upf"}),
 
 		nfStatus: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "nf_status",
@@ -151,17 +156,17 @@ func initSmfStats() *SmfStats {
 		sessRelease: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smf_pdu_session_release",
 			Help: "Number of SMF PDU sessions release",
-		}, []string{"msg_type", "direction", "result"}),
+		}, []string{"msg_type", labelDirection, "result"}),
 
 		sessFailure: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smf_pdu_session_failures",
 			Help: "counter of SMF PDU session establishment failure",
-		}, []string{"smf_id", "msg_type", "direction", "result"}),
+		}, []string{"smf_id", "msg_type", labelDirection, "result"}),
 
 		resSetupFailure: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "smf_resource_setup_failures",
 			Help: "counter of SMF PDU session resource setup failure",
-		}, []string{"smf_id", "supi", "pdu_session_id", "dnn"}),
+		}, []string{"smf_id", "supi", "pdu_session_id", labelDnn}),
 
 		ue_session_ip_info: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "ue_supi_ip_info",
